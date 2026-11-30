@@ -154,6 +154,8 @@ struct ClientInner {
     session_shared: Option<Arc<SessionShared>>,
     // A moq_connect is in progress on this client
     connecting: bool,
+    // Ends the connect in progress when set
+    connect_cancel: Option<tokio::sync::watch::Sender<bool>>,
     // Bumped by every connect attempt, disconnect and destroy, so a session
     // run task only reports the end of the session it was started for
     session_generation: u64,
@@ -236,6 +238,12 @@ fn clear_session(inner: &mut ClientInner) {
             task.abort();
         }
     }
+    // A connect still in progress belongs to the generation that just ended:
+    // stop it, and let a new one start at once.
+    if let Some(cancel) = inner.connect_cancel.take() {
+        cancel.send_replace(true);
+    }
+    inner.connecting = false;
     // The announce listener belongs to the session's subscriber
     if let Some(task) = inner.announce_task.take() {
         task.abort();
@@ -862,6 +870,7 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 #[cfg(feature = "with_moq_draft18")]
                 session_shared: None,
                 connecting: false,
+                connect_cancel: None,
                 session_generation: 0,
             })),
             callback_gate: Arc::new(CallbackGate::default()),
@@ -1061,7 +1070,13 @@ unsafe fn moq_connect_impl(
     // async operations: a callback may call back into the library, and the
     // async block needs to be able to lock the mutex to update state
     let client_inner = client_ref.inner.clone();
+    // The client may be destroyed by another thread while this call is
+    // blocked: from here on only these clones are used, never `client`.
+    let client_state = client_ref.inner.clone();
     let callback_gate = client_ref.callback_gate.clone();
+    let cancel = tokio::sync::watch::Sender::new(false);
+    let mut cancelled = cancel.subscribe();
+    inner.connect_cancel = Some(cancel);
     drop(inner); // Explicitly drop the MutexGuard
 
     // Notify connecting state (with panic protection)
@@ -1095,7 +1110,7 @@ unsafe fn moq_connect_impl(
     
     log::debug!("🔍 [CONNECT] Starting connection to {}", url_str_clone);
     
-    let result = RUNTIME.block_on(async move {
+    let attempt_work = async move {
         log::debug!("🔍 [CONNECT] Inside runtime.block_on, wrapping with timeout");
         // Wrap the entire connection process in a timeout
         match timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), async {
@@ -1258,6 +1273,7 @@ unsafe fn moq_connect_impl(
                 return Err(CONNECT_CANCELLED.to_string());
             }
             inner.connecting = false;
+            inner.connect_cancel = None;
             inner.publisher = Some(publisher);
             inner.subscriber = Some(subscriber);
             inner.connected = true;
@@ -1299,6 +1315,15 @@ unsafe fn moq_connect_impl(
                 Err(format!("Connection timeout after {} seconds", CONNECT_TIMEOUT_SECS))
             }
         }
+    };
+    // moq_disconnect or moq_client_destroy on another thread ends the attempt
+    // at once; whatever it had opened is dropped with it.
+    let result = RUNTIME.block_on(async move {
+        tokio::select! {
+            biased;
+            result = attempt_work => result,
+            _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CONNECT_CANCELLED.to_string()),
+        }
     });
 
     log::debug!("🔍 [CONNECT] block_on completed, processing result");
@@ -1315,7 +1340,7 @@ unsafe fn moq_connect_impl(
             set_last_error(e.clone());
             
             // Notify connection failure and clean up partial state
-            let inner_result = client_ref.inner.lock();
+            let inner_result = client_state.lock();
             let mut inner = match inner_result {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -1323,11 +1348,12 @@ unsafe fn moq_connect_impl(
                     poisoned.into_inner()
                 }
             };
-            inner.connecting = false;
             // Cancelled by moq_disconnect or moq_client_destroy: the state is
             // no longer this attempt's, and DISCONNECTED was the last callback.
             let cancelled = inner.session_generation != attempt;
             if !cancelled {
+                inner.connecting = false;
+                inner.connect_cancel = None;
                 inner.connected = false;
                 inner.url = None;
                 inner.connection_callback = None;
@@ -5079,6 +5105,69 @@ mod tests {
             assert_eq!(result.code, MoqResultCode::MoqErrorInternal);
             unsafe { moq_free_str(result.message); }
             unsafe { (*client).inner.lock().unwrap().connecting = false; }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        struct SendPtr(*mut MoqClient);
+        unsafe impl Send for SendPtr {}
+
+        /// Starts a connect to an address that never answers (the discard
+        /// port on loopback) on its own thread; returns once it is pending.
+        fn pending_connect(client: *mut MoqClient) -> std::thread::JoinHandle<(MoqResultCode, String, std::time::Duration)> {
+            let state = unsafe { (*client).inner.clone() };
+            let pointer = SendPtr(client);
+            let thread = std::thread::spawn(move || {
+                let pointer = pointer;
+                let url = CString::new("https://127.0.0.1:9/TOKEN").unwrap();
+                let start = std::time::Instant::now();
+                let result = unsafe { moq_connect(pointer.0, url.as_ptr(), None, std::ptr::null_mut()) };
+                let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+                unsafe { moq_free_str(result.message); }
+                (result.code, message, start.elapsed())
+            });
+            while !state.lock().unwrap().connecting {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Let the attempt get into its dial.
+            std::thread::sleep(Duration::from_millis(100));
+            thread
+        }
+
+        #[test]
+        fn test_destroy_during_a_pending_connect_cancels_it() {
+            let client = moq_client_create();
+            let attempt = pending_connect(client);
+            unsafe { moq_client_destroy(client); }
+            let (code, message, took) = attempt.join().unwrap();
+            assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
+            assert_eq!(message, CONNECT_CANCELLED);
+            assert!(took < Duration::from_secs(5), "the cancelled connect returned after {:?}", took);
+        }
+
+        #[test]
+        fn test_disconnect_during_a_pending_connect_frees_the_client_for_a_new_one() {
+            let client = moq_client_create();
+            let first = pending_connect(client);
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+
+            // A new attempt starts at once; it is not "already connecting".
+            let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+            let second = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            let second_message = unsafe { CStr::from_ptr(second.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(second.message); }
+            assert_eq!(second.code, MoqResultCode::MoqErrorConnectionFailed, "{}", second_message);
+            assert!(!second_message.contains("already"), "{}", second_message);
+
+            let (code, message, took) = first.join().unwrap();
+            assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
+            assert_eq!(message, CONNECT_CANCELLED);
+            assert!(took < Duration::from_secs(5), "the cancelled connect returned after {:?}", took);
+            {
+                // Neither attempt installed a session or left state behind.
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(!inner.connected && !inner.connecting && inner.url.is_none());
+            }
             unsafe { moq_client_destroy(client); }
         }
 

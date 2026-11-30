@@ -299,11 +299,12 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  *       anything. After a failed attempt, or after the session ended, the
  *       same client may connect again.
  * @note moq_disconnect() or moq_client_destroy() from another thread during
- *       an attempt cancels it: MOQ_STATE_DISCONNECTED is the last callback and
- *       moq_connect() returns MOQ_ERROR_CONNECTION_FAILED "Connect cancelled by
- *       moq_disconnect" when the attempt completes or times out (it is not
- *       interrupted early). Do not destroy the client before moq_connect()
- *       has returned.
+ *       an attempt is allowed and cancels it at once: moq_connect() returns
+ *       MOQ_ERROR_CONNECTION_FAILED "Connect cancelled by moq_disconnect"
+ *       without a further callback (after moq_disconnect(),
+ *       MOQ_STATE_DISCONNECTED was the last one), and nothing of the attempt
+ *       remains. After moq_disconnect() the client can connect again
+ *       immediately, even before the cancelled call has returned.
  * @note An invalid URL is rejected before the callback is stored or invoked.
  * @note The build's draft must match the relay's; moq_version() names it.
  * @note connection_callback: CONNECTING, then CONNECTED or FAILED, run on the
