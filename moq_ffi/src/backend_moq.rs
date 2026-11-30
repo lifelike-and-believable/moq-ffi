@@ -253,21 +253,52 @@ async fn report_session_end_from_task(
     .await;
 }
 
+/// The text given to the session-end callback. `close` is how the transport
+/// says the connection was closed (the peer's close code and reason, when it
+/// gave one); `run_error` is the error the MoQ session stopped on, which is
+/// often only its symptom (a control stream that ended mid-message).
+fn session_end_reason(run_error: Option<&str>, close: Option<&str>) -> String {
+    match (close, run_error) {
+        (Some(close), Some(error)) if !error.contains(close) => {
+            format!("Session ended: {} ({})", close, error)
+        }
+        (_, Some(error)) => format!("Session ended: {}", error),
+        (Some(close), None) => format!("Session ended: {}", close),
+        (None, None) => "Session ended: closed".to_string(),
+    }
+}
+
 /// Runs the MoQ session and reports its end to the client.
 async fn run_session(
     session: Session,
+    #[cfg(feature = "with_moq_draft18")] transport: web_transport_quinn::Session,
     client: Arc<Mutex<ClientInner>>,
     gate: Arc<CallbackGate>,
     generation: u64,
 ) {
-    let (state, reason) = match session.run().await {
+    let result = session.run().await;
+
+    // How the connection was closed, if it was: the session's own error can
+    // arrive first and name only a stream that ended.
+    #[cfg(feature = "with_moq_draft18")]
+    let close = timeout(Duration::from_millis(500), transport.closed())
+        .await
+        .ok()
+        .map(|e| e.to_string());
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let close: Option<String> = None;
+
+    let (state, reason) = match result {
         Ok(()) => {
             log::info!("MoQ session ended");
-            (MoqConnectionState::MoqStateDisconnected, "Session ended: closed".to_string())
+            (MoqConnectionState::MoqStateDisconnected, session_end_reason(None, close.as_deref()))
         }
         Err(e) => {
             log::error!("MoQ session error: {}", e);
-            (MoqConnectionState::MoqStateFailed, format!("Session ended: {}", e))
+            (
+                MoqConnectionState::MoqStateFailed,
+                session_end_reason(Some(&e.to_string()), close.as_deref()),
+            )
         }
     };
     report_session_end_from_task(client, gate, generation, state, reason).await;
@@ -1020,13 +1051,15 @@ unsafe fn moq_connect_impl(
             inner.connected = true;
             #[cfg(feature = "with_moq_draft18")]
             {
-                inner.datagram_session = Some(datagram_session);
+                inner.datagram_session = Some(datagram_session.clone());
             }
             inner.session_generation += 1;
 
             // Spawn task to run the session; it reports the session's end
             let task = RUNTIME.spawn(run_session(
                 moq_session,
+                #[cfg(feature = "with_moq_draft18")]
+                datagram_session,
                 client_inner.clone(),
                 callback_gate.clone(),
                 inner.session_generation,
@@ -4367,6 +4400,27 @@ mod tests {
             let text = seen.lock().unwrap().clone().expect("FAILED callback did not run");
             assert_eq!(text, "Session ended: closed by peer: 3 (bad path <path>)");
             unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_session_end_reason_prefers_the_close_reason() {
+            assert_eq!(
+                session_end_reason(
+                    Some("decode error: fill buffer"),
+                    Some("webtransport error: closed: code=3 reason=scope resolution failed")
+                ),
+                "Session ended: webtransport error: closed: code=3 reason=scope resolution failed (decode error: fill buffer)"
+            );
+            // The session's error already says how the connection closed.
+            assert_eq!(
+                session_end_reason(
+                    Some("webtransport error: session error: connection error: timed out"),
+                    Some("connection error: timed out")
+                ),
+                "Session ended: webtransport error: session error: connection error: timed out"
+            );
+            assert_eq!(session_end_reason(Some("internal error"), None), "Session ended: internal error");
+            assert_eq!(session_end_reason(None, None), "Session ended: closed");
         }
 
         unsafe extern "C" fn reconnect_on_failed(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
