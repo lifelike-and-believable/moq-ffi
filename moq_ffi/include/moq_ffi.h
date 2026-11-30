@@ -232,8 +232,9 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  *       The URL path is sent unchanged in the WebTransport CONNECT request, so a
  *       relay connection token may be carried there
  *       (e.g. "https://relay.example.com/<TOKEN>"). Logs and error messages name
- *       only scheme, host and port. A path with empty segments or
- *       percent-encoded characters is rejected with MOQ_ERROR_INVALID_ARGUMENT.
+ *       only scheme, host and port. A path longer than 1024 bytes, or with
+ *       empty segments or percent-encoded characters, is rejected with
+ *       MOQ_ERROR_INVALID_ARGUMENT.
  */
 MOQ_API MoqResult moq_connect(
     MoqClient* client,
