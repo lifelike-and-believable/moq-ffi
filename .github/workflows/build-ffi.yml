@@ -187,30 +187,45 @@ jobs:
           cd moq_ffi
           cargo test --locked --features ${{ matrix.feature }}
 
+  # Live draft-18 relay tests (moq_ffi/tests/relay_integration_draft18.rs).
+  # They need the repository secret MOQ_FFI_TEST_RELAY_TOKEN (a Cloudflare
+  # publish+subscribe relay connection token); without it the job passes and
+  # says in its summary that the live tests were skipped. Not part of
+  # release-assets, so a live failure is visible without blocking a release.
   cloudflare-integration-tests:
-    name: Cloudflare Integration Tests
-    runs-on: ubuntu-latest
+    name: Live relay tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            rustflags: ''
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rustflags: -C target-feature=+crt-static
     env:
       CARGO_TERM_COLOR: always
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      MOQ_FFI_TEST_RELAY_URL: https://draft-18.cloudflare.mediaoverquic.com
+      MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: 'recursive'
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential
-
       - name: Install Rust 1.87.0
         uses: actions-rs/toolchain@v1
         with:
           toolchain: 1.87.0
           profile: minimal
-          target: x86_64-unknown-linux-gnu
+          target: ${{ matrix.target }}
           override: true
 
       - name: Cache cargo
@@ -219,11 +234,24 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Run Cloudflare integration tests
+      - name: Build live tests (with_moq_draft18)
+        shell: bash
         run: |
           cd moq_ffi
-          cargo test --features with_moq_draft07 --test cloudflare_relay_integration -- --ignored --nocapture
-        continue-on-error: true
+          cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 --no-run
+
+      - name: Report skipped live tests
+        if: env.MOQ_FFI_TEST_RELAY_TOKEN == ''
+        shell: bash
+        run: |
+          echo "Live relay tests skipped: repository secret MOQ_FFI_TEST_RELAY_TOKEN is not set." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run live relay tests
+        if: env.MOQ_FFI_TEST_RELAY_TOKEN != ''
+        shell: bash
+        run: |
+          cd moq_ffi
+          cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
 
   c-cpp-tests-linux:
     name: C/C++ Tests (Linux)
