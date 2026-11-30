@@ -1903,68 +1903,8 @@ unsafe fn moq_subscribe_impl(
             }
         };
 
-        log::debug!("Starting track reader for {:?}/{}", track_namespace_log, track_name_log);
-
-        // Get the mode - following moq-sub pattern
-        let mode_result = track.mode().await;
-        match mode_result {
-            Ok(mode) => {
-                use moq::serve::TrackReaderMode;
-                
-                match mode {
-                    TrackReaderMode::Subgroups(mut groups) => {
-                        // Following moq-sub recv_track pattern exactly
-                        log::debug!("Track {:?}/{} using Subgroups mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = groups.next().await {
-                            log::trace!("Received group {} for {:?}/{}", group.group_id, track_namespace_log, track_name_log);
-                            // Following moq-sub recv_group pattern
-                            while let Ok(Some(mut object)) = group.next().await {
-                                log::trace!("Received object {} in group {}", object.object_id, group.group_id);
-                                // Following moq-sub recv_object pattern
-                                let mut buf = Vec::with_capacity(object.size);
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    deliver_data(&inner_clone, &buf);
-                                }
-                            }
-                        }
-                        log::debug!("Track {:?}/{} subgroups ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Stream(mut stream) => {
-                        log::debug!("Track {:?}/{} using Stream mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = stream.next().await {
-                            while let Ok(Some(mut object)) = group.next().await {
-                                let mut buf = Vec::new();
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    deliver_data(&inner_clone, &buf);
-                                }
-                            }
-                        }
-                        log::debug!("Track {:?}/{} stream ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Datagrams(mut datagrams) => {
-                        log::debug!("Track {:?}/{} using Datagrams mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(datagram)) = datagrams.read().await {
-                            let buf = datagram.payload.to_vec();
-                            if !buf.is_empty() {
-                                deliver_data(&inner_clone, &buf);
-                            }
-                        }
-                        log::debug!("Track {:?}/{} datagrams ended", track_namespace_log, track_name_log);
-                    }
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to get track mode for {:?}/{}: {}", track_namespace_log, track_name_log, e);
-            }
-        }
+        let label = format!("{:?}/{}", track_namespace_log, track_name_log);
+        read_track(track, &label, |buf| deliver_data(&inner_clone, buf)).await;
     });
 
     // Store reader task (with proper error handling)
@@ -2516,65 +2456,11 @@ unsafe fn moq_subscribe_catalog_impl(
             }
         };
 
-        log::debug!("Starting catalog reader for {:?}/{}", track_namespace_log, track_name_log);
-
-        // Get the mode - following moq-sub pattern
-        let mode_result = track.mode().await;
-        match mode_result {
-            Ok(mode) => {
-                use moq::serve::TrackReaderMode;
-                
-                match mode {
-                    TrackReaderMode::Subgroups(mut groups) => {
-                        log::debug!("Catalog {:?}/{} using Subgroups mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = groups.next().await {
-                            while let Ok(Some(mut object)) = group.next().await {
-                                // Read the complete catalog object
-                                let mut buf = Vec::with_capacity(object.size);
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    // Parse catalog and invoke callback
-                                    deliver_catalog(&inner_clone, &buf, &track_namespace_log, &track_name_log);
-                                }
-                            }
-                        }
-                        log::debug!("Catalog {:?}/{} subgroups ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Stream(mut stream) => {
-                        log::debug!("Catalog {:?}/{} using Stream mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = stream.next().await {
-                            while let Ok(Some(mut object)) = group.next().await {
-                                let mut buf = Vec::new();
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    deliver_catalog(&inner_clone, &buf, &track_namespace_log, &track_name_log);
-                                }
-                            }
-                        }
-                        log::debug!("Catalog {:?}/{} stream ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Datagrams(mut datagrams) => {
-                        log::debug!("Catalog {:?}/{} using Datagrams mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(datagram)) = datagrams.read().await {
-                            let buf = datagram.payload.to_vec();
-                            if !buf.is_empty() {
-                                deliver_catalog(&inner_clone, &buf, &track_namespace_log, &track_name_log);
-                            }
-                        }
-                        log::debug!("Catalog {:?}/{} datagrams ended", track_namespace_log, track_name_log);
-                    }
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to get track mode for catalog {:?}/{}: {}", track_namespace_log, track_name_log, e);
-            }
-        }
+        let label = format!("catalog {:?}/{}", track_namespace_log, track_name_log);
+        read_track(track, &label, |buf| {
+            deliver_catalog(&inner_clone, buf, &track_namespace_log, &track_name_log)
+        })
+        .await;
     });
 
     // Store reader task
@@ -2596,6 +2482,65 @@ unsafe fn moq_subscribe_catalog_impl(
 
     log::info!("Subscribed to catalog {}/{}", namespace_str, track_name_str);
     Box::into_raw(Box::new(subscriber))
+}
+
+/// Reads every object of a subscribed track until the track ends and hands
+/// each non-empty payload to `deliver`, following the moq-sub pattern.
+async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u8])) {
+    use moq::serve::TrackReaderMode;
+
+    log::debug!("Starting track reader for {}", label);
+    let mode = match track.mode().await {
+        Ok(mode) => mode,
+        Err(e) => {
+            log::error!("Failed to get track mode for {}: {}", label, e);
+            return;
+        }
+    };
+
+    match mode {
+        TrackReaderMode::Subgroups(mut groups) => {
+            log::debug!("Track {} using Subgroups mode", label);
+            while let Ok(Some(mut group)) = groups.next().await {
+                log::trace!("Received group {} for {}", group.group_id, label);
+                while let Ok(Some(mut object)) = group.next().await {
+                    log::trace!("Received object {} in group {}", object.object_id, group.group_id);
+                    let mut buf = Vec::with_capacity(object.size);
+                    while let Ok(Some(chunk)) = object.read().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if !buf.is_empty() {
+                        deliver(&buf);
+                    }
+                }
+            }
+            log::debug!("Track {} subgroups ended", label);
+        }
+        TrackReaderMode::Stream(mut stream) => {
+            log::debug!("Track {} using Stream mode", label);
+            while let Ok(Some(mut group)) = stream.next().await {
+                while let Ok(Some(mut object)) = group.next().await {
+                    let mut buf = Vec::new();
+                    while let Ok(Some(chunk)) = object.read().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if !buf.is_empty() {
+                        deliver(&buf);
+                    }
+                }
+            }
+            log::debug!("Track {} stream ended", label);
+        }
+        TrackReaderMode::Datagrams(mut datagrams) => {
+            log::debug!("Track {} using Datagrams mode", label);
+            while let Ok(Some(datagram)) = datagrams.read().await {
+                if !datagram.payload.is_empty() {
+                    deliver(&datagram.payload);
+                }
+            }
+            log::debug!("Track {} datagrams ended", label);
+        }
+    }
 }
 
 /// Invokes the subscriber's data callback with `buf`.
