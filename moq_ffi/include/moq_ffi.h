@@ -357,6 +357,27 @@ MOQ_API MoqResult moq_publish_data(
  * @param data_callback Callback for received data
  * @param user_data User context pointer passed to callbacks
  * @return Handle to the subscriber or NULL on failure
+ *
+ * @note The call returns before the relay has answered; a non-NULL handle
+ *       does not mean the relay accepted the subscription.
+ * @note Draft 18: the library keeps the subscription alive. If the relay
+ *       refuses it (for example because nothing publishes the track yet) or
+ *       it ends (the publisher stopped, restarted or was replaced), the
+ *       library subscribes again by itself: after 250 ms, then 500 ms, 1 s and
+ *       every 2 s, until the relay accepts, or until moq_unsubscribe(),
+ *       moq_subscriber_destroy() or the end of the session. A receiver may
+ *       therefore be started before its sender, and picks a sender that
+ *       restarts up again, within about 2 s of the track being published.
+ *       moq_is_subscribed() tells whether the subscription is active now.
+ *       Data arrives only while it is active: objects published while it was
+ *       not are not delivered later, and nothing is delivered twice. Objects
+ *       arrive in publish order within each active period; a new period
+ *       starts with what is published after the relay accepted it.
+ *       The subscriber does not outlive its session: after the connection
+ *       callback reported FAILED or DISCONNECTED, destroy it, and subscribe
+ *       again after moq_connect().
+ * @note Draft 07 and Draft 14: one attempt only. If the relay refuses it,
+ *       no data arrives and nothing reports it.
  */
 MOQ_API MoqSubscriber* moq_subscribe(
     MoqClient* client,
@@ -376,9 +397,12 @@ MOQ_API void moq_subscriber_destroy(MoqSubscriber* subscriber);
  * Unsubscribe from a track without destroying the subscriber handle
  * 
  * This function stops receiving data from the track by:
- * - Aborting the reader task (stops processing incoming data)
- * - Ending the subscription, which sends UNSUBSCRIBE to the relay
- *   (moq_subscriber_destroy() does the same)
+ * - Stopping the reader (no more incoming data is processed)
+ * - Ending the subscription at the relay, and (Draft 18) the library's
+ *   attempts to renew it; moq_subscriber_destroy() does the same.
+ *   On the wire moq-transport writes an UNSUBSCRIBE message on the
+ *   subscription's own request stream and then finishes that stream
+ *   (Draft 18), or sends UNSUBSCRIBE on the control stream (Draft 07/14).
  * - Marking the subscriber as unsubscribed
  * 
  * After calling this function:
@@ -419,6 +443,16 @@ MOQ_API MoqResult moq_unsubscribe(MoqSubscriber* subscriber);
  * @param subscriber Subscriber handle
  * @return true if actively subscribed, false if null/unsubscribed/error
  * 
+ * @note Draft 18: true only while the relay has accepted the subscription and
+ *       not ended it. It is false straight after moq_subscribe() until the
+ *       relay answers (normally a few tens of milliseconds), false while the
+ *       track is not being published, and false after the session ended. When
+ *       it returns false for a subscriber that was not unsubscribed,
+ *       moq_last_error() on the same thread gives the latest reason, as
+ *       "Subscription not active: <reason>" (the relay's refusal, the
+ *       publisher's end-of-track code, or "session ended").
+ * @note Draft 07 and Draft 14: true from moq_subscribe() until
+ *       moq_unsubscribe(), whatever the relay answered.
  * @note Thread-safe
  * @note Available since: v0.2.0
  */

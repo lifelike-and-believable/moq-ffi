@@ -226,6 +226,18 @@ impl Subscription {
         Subscription { ptr, sink }
     }
 
+    /// Waits until the relay has accepted the subscription.
+    fn wait_active(&self, within: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < within {
+            if unsafe { moq_is_subscribed(self.ptr) } {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
     fn wait_for(&self, count: usize, within: Duration) -> usize {
         let start = Instant::now();
         while self.sink.count() < count && start.elapsed() < within {
@@ -286,6 +298,11 @@ fn payload(seed: u8, k: u8, len: usize) -> Vec<u8> {
     let mut p: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed).wrapping_add(k)).collect();
     p[0] = k;
     p
+}
+
+/// The sequence byte of each payload, for readable failure messages.
+fn first_bytes(payloads: &[Vec<u8>]) -> Vec<u8> {
+    payloads.iter().map(|p| p.first().copied().unwrap_or(0)).collect()
 }
 
 /// Time for PUBLISH_NAMESPACE and SUBSCRIBE to settle at the relay.
@@ -448,6 +465,136 @@ fn live_unsubscribe_then_resubscribe() {
         second.wait_for(3, DELIVERY);
         println!("first subscription {} payloads, second {}", first.sink.count(), second.sink.count());
         assert_eq!(second.sink.take(), batch2, "resubscription did not receive the new payloads");
+    });
+}
+
+/// The longest the library waits between subscribe attempts, with margin.
+const RESUBSCRIBE: Duration = Duration::from_secs(8);
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_subscribe_before_announce() {
+    bounded("live_subscribe_before_announce", |relay| {
+        let namespace = unique_namespace();
+        let mode = MoqDeliveryMode::MoqDeliveryStream;
+        let pub_client = Client::connect(&relay, "pub");
+        let sub_client = Client::connect(&relay, "sub");
+
+        // The receiver starts 2 s before its sender.
+        let subscription = Subscription::new(&sub_client, &namespace, "primary");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !unsafe { moq_is_subscribed(subscription.ptr) },
+            "moq_is_subscribed is true although nothing publishes the track"
+        );
+        let reason = last_error(&relay);
+        println!("before announce: is_subscribed=false, reason: {}", reason);
+
+        announce(&relay, &pub_client, &namespace);
+        let publisher = Publisher::new(&pub_client, &namespace, "primary", mode);
+        let waited = Instant::now();
+        assert!(
+            subscription.wait_active(RESUBSCRIBE),
+            "subscription made before the announce was not accepted within {:?} of it",
+            RESUBSCRIBE
+        );
+        println!("subscription accepted {:.2?} after the announce", waited.elapsed());
+
+        let sent: Vec<Vec<u8>> = (1..=10u8).map(|k| payload(5, k, 64)).collect();
+        for p in &sent {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        subscription.wait_for(sent.len(), DELIVERY);
+        let received = subscription.sink.take();
+        println!("published {} after acceptance, received {}", sent.len(), received.len());
+        assert!(
+            received == sent,
+            "payloads published after acceptance were not all delivered in order: got {:?}",
+            first_bytes(&received)
+        );
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_publisher_restart_resumes() {
+    bounded("live_publisher_restart_resumes", |relay| {
+        let namespace = unique_namespace();
+        let mode = MoqDeliveryMode::MoqDeliveryStream;
+        let sub_client = Client::connect(&relay, "sub");
+
+        let first_sender = Client::connect(&relay, "pub1");
+        announce(&relay, &first_sender, &namespace);
+        let publisher = Publisher::new(&first_sender, &namespace, "primary", mode);
+        std::thread::sleep(SETTLE);
+        let subscription = Subscription::new(&sub_client, &namespace, "primary");
+        assert!(subscription.wait_active(RESUBSCRIBE), "first subscription was not accepted");
+        let batch1: Vec<Vec<u8>> = (1..=5u8).map(|k| payload(6, k, 64)).collect();
+        for p in &batch1 {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        subscription.wait_for(batch1.len(), DELIVERY);
+
+        // The sender goes away entirely and a new one takes its place.
+        drop(publisher);
+        drop(first_sender);
+        let gone = Instant::now();
+        while unsafe { moq_is_subscribed(subscription.ptr) } && gone.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!(
+            "sender gone: is_subscribed={} after {:.2?}, reason: {}",
+            unsafe { moq_is_subscribed(subscription.ptr) },
+            gone.elapsed(),
+            last_error(&relay)
+        );
+        std::thread::sleep(Duration::from_secs(1));
+
+        let second_sender = Client::connect(&relay, "pub2");
+        announce(&relay, &second_sender, &namespace);
+        let publisher = Publisher::new(&second_sender, &namespace, "primary", mode);
+        let waited = Instant::now();
+        assert!(
+            subscription.wait_active(RESUBSCRIBE),
+            "subscriber did not pick the new sender up within {:?}",
+            RESUBSCRIBE
+        );
+        println!("subscription accepted again {:.2?} after the new announce", waited.elapsed());
+        let batch2: Vec<Vec<u8>> = (11..=15u8).map(|k| payload(6, k, 64)).collect();
+        for p in &batch2 {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        subscription.wait_for(batch1.len() + batch2.len(), DELIVERY);
+
+        // The sender keeps its session but destroys and recreates the publisher.
+        drop(publisher);
+        std::thread::sleep(Duration::from_secs(1));
+        let publisher = Publisher::new(&second_sender, &namespace, "primary", mode);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            subscription.wait_active(RESUBSCRIBE),
+            "subscriber did not pick the recreated publisher up within {:?}",
+            RESUBSCRIBE
+        );
+        let batch3: Vec<Vec<u8>> = (21..=25u8).map(|k| payload(6, k, 64)).collect();
+        for p in &batch3 {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        subscription.wait_for(15, DELIVERY);
+
+        let received = subscription.sink.take();
+        let expected: Vec<Vec<u8>> = batch1.into_iter().chain(batch2).chain(batch3).collect();
+        println!("received sequence {:?}", first_bytes(&received));
+        assert!(
+            received == expected,
+            "expected each sender's payloads once, in order: got {:?}, want {:?}",
+            first_bytes(&received),
+            first_bytes(&expected)
+        );
     });
 }
 

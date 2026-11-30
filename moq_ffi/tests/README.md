@@ -32,6 +32,9 @@ the full URL are never printed.
 STREAM and DATAGRAM publish/subscribe deliver byte-exact payloads on a fresh
 namespace per run; two namespaces stay isolated; an oversized datagram is
 refused while the track keeps delivering; unsubscribe then resubscribe;
+a subscriber started 2 s before the announce is accepted once the track is
+published and then receives everything; a sender that is replaced, or that
+recreates its publisher, is picked up again without repeats;
 a clean disconnect reports DISCONNECTED once; a token with one character
 changed fails (only when a token is set; it fails if the relay accepts the
 wrong token).

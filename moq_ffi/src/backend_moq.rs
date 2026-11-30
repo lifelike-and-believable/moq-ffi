@@ -308,6 +308,12 @@ struct SubscriberInner {
     subscribe_task: Option<tokio::task::JoinHandle<()>>,
     // Whether currently subscribed (false after unsubscribe)
     subscribed: bool,
+    // Whether the relay has accepted the subscription and not ended it
+    #[cfg(feature = "with_moq_draft18")]
+    active: bool,
+    // Why the subscription is not active: the latest refusal or end
+    #[cfg(feature = "with_moq_draft18")]
+    inactive_reason: Option<String>,
 }
 
 #[repr(C)]
@@ -1760,6 +1766,7 @@ pub unsafe extern "C" fn moq_subscribe(
     })
 }
 
+#[cfg_attr(feature = "with_moq_draft18", allow(unreachable_code))]
 unsafe fn moq_subscribe_impl(
     client: *mut MoqClient,
     namespace: *const c_char,
@@ -1821,7 +1828,27 @@ unsafe fn moq_subscribe_impl(
         }
     };
 
+    #[cfg(feature = "with_moq_draft18")]
+    let session_generation = inner.session_generation;
+
     drop(inner);
+
+    // Draft 18 keeps the subscription alive itself (see keep_subscribed);
+    // the rest of this function is the other drafts' single attempt.
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        log::info!("Subscribing to {}/{}", namespace_str, track_name_str);
+        return start_subscription(
+            client_ref.inner.clone(),
+            session_generation,
+            subscriber_impl,
+            track_namespace,
+            track_name_str,
+            data_callback,
+            None,
+            user_data as usize,
+        );
+    }
 
     // Following moq-sub pattern:
     // 1. Create a Tracks for the namespace we want to subscribe to
@@ -1878,6 +1905,10 @@ unsafe fn moq_subscribe_impl(
         reader_task: None,
         subscribe_task: Some(subscribe_task),
         subscribed: true,
+        #[cfg(feature = "with_moq_draft18")]
+        active: false,
+        #[cfg(feature = "with_moq_draft18")]
+        inactive_reason: None,
     }));
 
     // Clone values for the async task
@@ -2036,6 +2067,10 @@ pub unsafe extern "C" fn moq_unsubscribe(subscriber: *mut MoqSubscriber) -> MoqR
         if let Some(task) = inner.subscribe_task.take() {
             task.abort();
         }
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            inner.active = false;
+        }
 
         // A reader task already waiting on this lock must not deliver more data.
         inner.data_callback = None;
@@ -2092,7 +2127,21 @@ pub unsafe extern "C" fn moq_is_subscribed(subscriber: *const MoqSubscriber) -> 
             }
         };
 
-        inner.subscribed
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            if inner.subscribed && !inner.active {
+                // Why not: retrievable with moq_last_error() after a false result
+                set_last_error(format!(
+                    "Subscription not active: {}",
+                    inner.inactive_reason.as_deref().unwrap_or("waiting for the relay's answer")
+                ));
+            }
+            inner.subscribed && inner.active
+        }
+        #[cfg(not(feature = "with_moq_draft18"))]
+        {
+            inner.subscribed
+        }
     }).unwrap_or(false)
 }
 
@@ -2319,6 +2368,7 @@ pub unsafe extern "C" fn moq_subscribe_catalog(
     })
 }
 
+#[cfg_attr(feature = "with_moq_draft18", allow(unreachable_code))]
 unsafe fn moq_subscribe_catalog_impl(
     client: *mut MoqClient,
     namespace: *const c_char,
@@ -2381,7 +2431,27 @@ unsafe fn moq_subscribe_catalog_impl(
         }
     };
 
+    #[cfg(feature = "with_moq_draft18")]
+    let session_generation = inner.session_generation;
+
     drop(inner);
+
+    // Draft 18 keeps the subscription alive itself (see keep_subscribed);
+    // the rest of this function is the other drafts' single attempt.
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        log::info!("Subscribing to catalog {}/{}", namespace_str, track_name_str);
+        return start_subscription(
+            client_ref.inner.clone(),
+            session_generation,
+            subscriber_impl,
+            track_namespace,
+            track_name_str,
+            None,
+            callback,
+            user_data as usize,
+        );
+    }
 
     // Create track subscription using the same pattern as moq_subscribe
     let tracks = Tracks::new(track_namespace.clone());
@@ -2431,6 +2501,10 @@ unsafe fn moq_subscribe_catalog_impl(
         reader_task: None,
         subscribe_task: Some(subscribe_task),
         subscribed: true,
+        #[cfg(feature = "with_moq_draft18")]
+        active: false,
+        #[cfg(feature = "with_moq_draft18")]
+        inactive_reason: None,
     }));
 
     // Clone values for the async task
@@ -2482,6 +2556,194 @@ unsafe fn moq_subscribe_catalog_impl(
 
     log::info!("Subscribed to catalog {}/{}", namespace_str, track_name_str);
     Box::into_raw(Box::new(subscriber))
+}
+
+/// First delay before a refused or ended subscription is tried again.
+#[cfg(feature = "with_moq_draft18")]
+const RESUBSCRIBE_FIRST_DELAY: Duration = Duration::from_millis(250);
+
+/// Longest delay between subscribe attempts: how long a receiver that was
+/// started first waits, at worst, after its sender appears. Every attempt
+/// uses a request ID, of which a moq-rs relay accepts 65536 per session, so
+/// one waiting track can retry for about 36 hours on one session.
+#[cfg(feature = "with_moq_draft18")]
+const RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// A subscription that lasted this long before it ended starts over with the
+/// first delay; a shorter one keeps backing off, so a track that is accepted
+/// and ended at once is not retried four times a second.
+#[cfg(feature = "with_moq_draft18")]
+const RESUBSCRIBE_STABLE_AFTER: Duration = Duration::from_secs(10);
+
+/// Delays between subscribe attempts: doubling from the first delay to the cap.
+#[cfg(feature = "with_moq_draft18")]
+struct Backoff {
+    next: Duration,
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl Backoff {
+    fn new() -> Self {
+        Backoff { next: RESUBSCRIBE_FIRST_DELAY }
+    }
+
+    fn reset(&mut self) {
+        self.next = RESUBSCRIBE_FIRST_DELAY;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (delay * 2).min(RESUBSCRIBE_MAX_DELAY);
+        delay
+    }
+}
+
+/// How one subscribe attempt ended, with the reason.
+#[cfg(feature = "with_moq_draft18")]
+enum AttemptEnd {
+    /// The relay did not accept the subscription.
+    Refused(String),
+    /// The subscription was accepted and ended later.
+    Ended(String),
+}
+
+/// Runs subscribe attempts until `keep_going` says stop, waiting between
+/// them with backoff. `on_inactive` receives the reason after each attempt.
+/// Aborting the task stops it at once, in an attempt or in a wait.
+#[cfg(feature = "with_moq_draft18")]
+async fn keep_subscribed<A, Fut>(
+    mut attempt: A,
+    keep_going: impl Fn() -> bool,
+    on_inactive: impl Fn(String),
+) where
+    A: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AttemptEnd>,
+{
+    let mut backoff = Backoff::new();
+    while keep_going() {
+        let started = std::time::Instant::now();
+        match attempt().await {
+            AttemptEnd::Refused(reason) => on_inactive(reason),
+            AttemptEnd::Ended(reason) => {
+                if started.elapsed() >= RESUBSCRIBE_STABLE_AFTER {
+                    backoff.reset();
+                }
+                on_inactive(reason);
+            }
+        }
+        tokio::time::sleep(backoff.next_delay()).await;
+    }
+}
+
+/// One SUBSCRIBE: waits for the relay's answer, then delivers the track's
+/// objects until the subscription ends. Dropping the future (task abort)
+/// drops the subscription, which sends UNSUBSCRIBE.
+#[cfg(feature = "with_moq_draft18")]
+async fn subscribe_once(
+    mut subscriber: MoqTransportSubscriber,
+    inner: &Arc<Mutex<SubscriberInner>>,
+    namespace: &TrackNamespace,
+    track_name: &str,
+) -> AttemptEnd {
+    // How long objects that arrived before the end may still take to deliver
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let (writer, reader) = serve::Track::new(namespace.clone(), track_name).produce();
+    let subscription = match subscriber.subscribe_open(writer).await {
+        Ok(subscription) => subscription,
+        Err(e) => return AttemptEnd::Refused(format!("relay refused the subscription: {}", e)),
+    };
+    log::info!("Subscription to {:?}/{} accepted", namespace, track_name);
+    set_subscription_active(inner, true);
+
+    let label = format!("{:?}/{}", namespace, track_name);
+    let read = read_track(reader, &label, |buf| {
+        deliver_data(inner, buf);
+        deliver_catalog(inner, buf, namespace, track_name);
+    });
+    tokio::pin!(read);
+
+    let reason = tokio::select! {
+        closed = subscription.closed() => {
+            let _ = timeout(DRAIN_TIMEOUT, &mut read).await;
+            match (subscription.publish_done(), closed) {
+                (Some(done), _) => format!(
+                    "publisher ended the track: code {} {}",
+                    done.status_code, done.reason.0
+                ),
+                (None, Err(e)) => format!("subscription ended: {}", e),
+                (None, Ok(())) => "subscription ended".to_string(),
+            }
+        }
+        _ = &mut read => "track ended".to_string(),
+    };
+    set_subscription_active(inner, false);
+    AttemptEnd::Ended(reason)
+}
+
+#[cfg(feature = "with_moq_draft18")]
+fn set_subscription_active(inner: &Mutex<SubscriberInner>, active: bool) {
+    let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
+    inner.active = active;
+    if active {
+        inner.inactive_reason = None;
+    }
+}
+
+/// Creates the subscriber handle and the task that keeps it subscribed for
+/// as long as the handle is subscribed and its session is connected.
+#[cfg(feature = "with_moq_draft18")]
+#[allow(clippy::too_many_arguments)]
+fn start_subscription(
+    client: Arc<Mutex<ClientInner>>,
+    session_generation: u64,
+    subscriber: MoqTransportSubscriber,
+    namespace: TrackNamespace,
+    track_name: String,
+    data_callback: MoqDataCallback,
+    catalog_callback: MoqCatalogCallback,
+    user_data: usize,
+) -> *mut MoqSubscriber {
+    let inner = Arc::new(Mutex::new(SubscriberInner {
+        namespace: namespace.clone(),
+        track_name: track_name.clone(),
+        data_callback,
+        catalog_callback,
+        user_data,
+        track: None,
+        reader_task: None,
+        subscribe_task: None,
+        subscribed: true,
+        active: false,
+        inactive_reason: None,
+    }));
+
+    let task_inner = inner.clone();
+    let task = RUNTIME.spawn(async move {
+        let session_alive = || {
+            let client = client.lock().unwrap_or_else(|p| p.into_inner());
+            client.connected && client.session_generation == session_generation
+        };
+        keep_subscribed(
+            || subscribe_once(subscriber.clone(), &task_inner, &namespace, &track_name),
+            || session_alive() && task_inner.lock().unwrap_or_else(|p| p.into_inner()).subscribed,
+            |reason| {
+                log::warn!("Subscription to {:?}/{} not active: {}", namespace, track_name, reason);
+                let mut inner = task_inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner.active = false;
+                inner.inactive_reason = Some(reason);
+            },
+        )
+        .await;
+        let mut inner = task_inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.active = false;
+        if inner.subscribed {
+            inner.inactive_reason = Some("session ended".to_string());
+        }
+    });
+    inner.lock().unwrap_or_else(|p| p.into_inner()).subscribe_task = Some(task);
+
+    Box::into_raw(Box::new(MoqSubscriber { inner }))
 }
 
 /// Reads every object of a subscribed track until the track ends and hands
@@ -4263,6 +4525,10 @@ mod tests {
                 reader_task: None,
                 subscribe_task: None,
                 subscribed: true,
+                #[cfg(feature = "with_moq_draft18")]
+                active: false,
+                #[cfg(feature = "with_moq_draft18")]
+                inactive_reason: Some("relay refused the subscription: not found".to_string()),
             }));
             let subscriber = Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() }));
             (subscriber, inner)
@@ -4360,6 +4626,125 @@ mod tests {
             unsafe { moq_subscriber_destroy(subscriber); }
             deliver_catalog(&reader_view, CATALOG_JSON, &namespace, "catalog");
             assert_eq!(counter.load(Ordering::SeqCst), 1, "catalog callback ran after destroy");
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Draft 18 Subscription Keep-Alive Tests
+     * ─────────────────────────────────────────────── */
+
+    #[cfg(feature = "with_moq_draft18")]
+    mod resubscribe {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        fn last_error_string() -> String {
+            let ptr = moq_last_error();
+            if ptr.is_null() {
+                return String::new();
+            }
+            unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() }
+        }
+
+        fn idle_subscriber() -> (*mut MoqSubscriber, Arc<Mutex<SubscriberInner>>) {
+            let inner = Arc::new(Mutex::new(SubscriberInner {
+                namespace: TrackNamespace::from_utf8_path("test/ns"),
+                track_name: "primary".to_string(),
+                data_callback: None,
+                catalog_callback: None,
+                user_data: 0,
+                track: None,
+                reader_task: None,
+                subscribe_task: None,
+                subscribed: true,
+                active: false,
+                inactive_reason: None,
+            }));
+            (Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() })), inner)
+        }
+
+        #[test]
+        fn test_backoff_doubles_to_the_cap_and_resets() {
+            let mut backoff = Backoff::new();
+            let delays: Vec<u64> = (0..6).map(|_| backoff.next_delay().as_millis() as u64).collect();
+            assert_eq!(delays, vec![250, 500, 1000, 2000, 2000, 2000]);
+            backoff.reset();
+            assert_eq!(backoff.next_delay(), Duration::from_millis(250));
+        }
+
+        #[test]
+        fn test_refused_subscription_is_retried_until_accepted() {
+            // Refused twice (no publisher yet), then accepted; the session then ends.
+            let attempts = AtomicUsize::new(0);
+            let alive = AtomicBool::new(true);
+            let reasons: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let start = std::time::Instant::now();
+            RUNTIME.block_on(keep_subscribed(
+                || {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 2 {
+                        alive.store(false, Ordering::SeqCst);
+                    }
+                    async move {
+                        if n < 2 {
+                            AttemptEnd::Refused("not found".to_string())
+                        } else {
+                            AttemptEnd::Ended("publisher ended the track".to_string())
+                        }
+                    }
+                },
+                || alive.load(Ordering::SeqCst),
+                |reason| reasons.lock().unwrap().push(reason),
+            ));
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                *reasons.lock().unwrap(),
+                vec!["not found", "not found", "publisher ended the track"]
+            );
+            // Waited 250 ms and 500 ms between the attempts, not a busy loop.
+            assert!(start.elapsed() >= Duration::from_millis(750), "{:?}", start.elapsed());
+        }
+
+        #[test]
+        fn test_abort_stops_retrying() {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counter = attempts.clone();
+            let task = RUNTIME.spawn(async move {
+                keep_subscribed(
+                    || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        async { AttemptEnd::Refused("not found".to_string()) }
+                    },
+                    || true,
+                    |_| {},
+                )
+                .await;
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            task.abort();
+            let at_abort = attempts.load(Ordering::SeqCst);
+            assert!(at_abort >= 2, "expected retries before the abort, saw {}", at_abort);
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(attempts.load(Ordering::SeqCst), at_abort, "retried after abort");
+        }
+
+        #[test]
+        fn test_is_subscribed_reports_relay_state_and_reason() {
+            let (subscriber, inner) = idle_subscriber();
+            assert!(!unsafe { moq_is_subscribed(subscriber) }, "not accepted yet");
+            assert_eq!(last_error_string(), "Subscription not active: waiting for the relay's answer");
+
+            inner.lock().unwrap().inactive_reason = Some("relay refused the subscription: not found".to_string());
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            assert_eq!(last_error_string(), "Subscription not active: relay refused the subscription: not found");
+
+            set_subscription_active(&inner, true);
+            assert!(unsafe { moq_is_subscribed(subscriber) });
+
+            let result = unsafe { moq_unsubscribe(subscriber) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            unsafe { moq_subscriber_destroy(subscriber); }
         }
     }
 
