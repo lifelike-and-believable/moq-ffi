@@ -571,6 +571,18 @@ unsafe fn moq_connect_impl(
         );
     }
 
+    // A draft 18 session refuses a connection path it cannot normalize, but
+    // only after the WebTransport handshake; reject it before dialing, and
+    // before the callback or the (possibly token-bearing) URL is stored.
+    #[cfg(feature = "with_moq_draft18")]
+    if let Ok(parsed) = url::Url::parse(&url_str) {
+        if let Err(e) = Session::normalize_connection_path(parsed.path()) {
+            let message = format!("Invalid URL path: {}", e);
+            set_last_error(message.clone());
+            return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &message);
+        }
+    }
+
     // Store connection callback
     inner.connection_callback = connection_callback;
     inner.connection_user_data = user_data as usize;
@@ -599,20 +611,6 @@ unsafe fn moq_connect_impl(
             );
         }
     };
-
-    // A draft 18 session refuses a connection path it cannot normalize, but
-    // only after the WebTransport handshake; reject it before dialing.
-    #[cfg(feature = "with_moq_draft18")]
-    if let Err(e) = Session::normalize_connection_path(parsed_url.path()) {
-        let message = format!("Invalid URL path: {}", e);
-        set_last_error(message.clone());
-        if let Some(callback) = connection_callback {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(user_data, MoqConnectionState::MoqStateFailed);
-            }));
-        }
-        return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &message);
-    }
 
     #[cfg(feature = "with_moq_draft18")]
     let url_for_log = url_for_log(&parsed_url);
@@ -3868,6 +3866,34 @@ mod tests {
                 assert!(message.to_lowercase().contains("path"), "{}: {}", bad, message);
                 unsafe { moq_client_destroy(client); }
             }
+        }
+
+        unsafe extern "C" fn count_state(user_data: *mut std::ffi::c_void, _state: MoqConnectionState) {
+            let counter = &*(user_data as *const std::sync::atomic::AtomicUsize);
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[test]
+        fn test_rejected_path_leaves_no_callback_or_url_behind() {
+            // The path is checked before the callback, user_data and URL are stored,
+            // so neither the connect nor a later disconnect calls the callback.
+            let counter = std::sync::atomic::AtomicUsize::new(0);
+            let user_data = &counter as *const _ as *mut std::ffi::c_void;
+            let client = moq_client_create();
+            let url = CString::new("https://127.0.0.1:9/a//SECRET-TOKEN").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), Some(count_state), user_data) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument);
+            take_message(result);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0, "callback fired on rejected path");
+            {
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(inner.url.is_none(), "rejected URL kept in client state");
+                assert!(inner.connection_callback.is_none());
+            }
+            let result = unsafe { moq_disconnect(client) };
+            take_message(result);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0, "disconnect called a stale callback");
+            unsafe { moq_client_destroy(client); }
         }
 
         #[test]
