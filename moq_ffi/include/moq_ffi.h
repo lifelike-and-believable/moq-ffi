@@ -153,6 +153,75 @@ typedef struct {
 typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, size_t track_count);
 
 /* ───────────────────────────────────────────────
+ * Threading and blocking
+ * ───────────────────────────────────────────────
+ *
+ * Every function may be called from any thread. Handles are internally
+ * locked; a handle must not be used after its destroy call has started.
+ *
+ * Calls that never wait for the network or the relay, and may be made from
+ * a frame, UI or real-time thread:
+ *   moq_init, moq_client_create, moq_announce_namespace,
+ *   moq_create_publisher, moq_create_publisher_ex, moq_publisher_destroy,
+ *   moq_publish_data, moq_subscribe, moq_subscribe_catalog,
+ *   moq_subscribe_announces, moq_is_connected, moq_free_str, moq_version,
+ *   moq_last_error.
+ *   They take short internal locks and start background work. Against a
+ *   relay that had stopped answering, each returned in about 0.1 ms or less
+ *   (the slowest of 60,000 publishes took 1.3 ms).
+ *   moq_publish_data copies the payload and returns: the session sends it
+ *   in the background, and when the relay is slow the transport drops what a
+ *   lagging subscription cannot take instead of making the caller wait.
+ *
+ * Calls that can wait for one of your callbacks, and for nothing else:
+ *   moq_unsubscribe, moq_subscriber_destroy, moq_is_subscribed
+ *     wait while that subscriber's data (or catalog) callback is running on
+ *     a library thread: at most the duration of one callback invocation.
+ *     They do not wait for the relay to acknowledge the unsubscribe.
+ *   moq_disconnect, moq_client_destroy
+ *     wait while a connection callback of that client is running on another
+ *     thread: at most the duration of one callback invocation. They do not
+ *     wait for the connection to close. moq_disconnect also invokes the
+ *     connection callback (MOQ_STATE_DISCONNECTED) on the calling thread.
+ *   Keep callbacks short (hand the work to your own thread or queue) and
+ *   these calls are safe on a frame thread too.
+ *
+ * The one call that waits for the network:
+ *   moq_connect blocks until the session is established or has failed, at
+ *     most 30 seconds. Call it from a background thread.
+ *
+ * Callback threads:
+ *   Connection callback: MOQ_STATE_CONNECTING, and MOQ_STATE_CONNECTED or
+ *     MOQ_STATE_FAILED for the attempt, on the thread that called
+ *     moq_connect; MOQ_STATE_DISCONNECTED from moq_disconnect on the thread
+ *     that called it; the end of a session that ended on its own
+ *     (MOQ_STATE_FAILED or MOQ_STATE_DISCONNECTED) on a library thread, up
+ *     to 0.5 s after the session ended.
+ *   Data, catalog and announce callbacks: on library worker threads. The
+ *     callbacks of one subscriber never run concurrently; different
+ *     subscribers' callbacks may.
+ *
+ * Inside a callback:
+ *   - Any non-waiting call above is allowed, on any handle.
+ *   - A connection callback may call moq_disconnect on its client. The
+ *     callback for a session that ended on its own may also call
+ *     moq_connect; while it runs, moq_disconnect and moq_client_destroy
+ *     from other threads wait for it (a reconnect inside the callback holds
+ *     them for up to 30 seconds).
+ *   - moq_connect must not be called from a data, catalog or announce
+ *     callback, nor from the MOQ_STATE_CONNECTED callback: it returns
+ *     MOQ_ERROR_UNSUPPORTED there.
+ *   - A data, catalog or announce callback must not call moq_unsubscribe,
+ *     moq_subscriber_destroy or moq_is_subscribed on the subscriber it is
+ *     being called for (that deadlocks).
+ *   - No callback may destroy the client it is being called for.
+ *   - After moq_unsubscribe or moq_subscriber_destroy has returned, that
+ *     subscriber's callback is not running and will not run again. After
+ *     moq_disconnect or moq_client_destroy has returned, no connection
+ *     callback is running, and none will run for the ended session.
+ */
+
+/* ───────────────────────────────────────────────
  * Initialization
  * ─────────────────────────────────────────────── */
 
