@@ -785,6 +785,12 @@ unsafe fn moq_connect_impl(
     // Ensure crypto provider is initialized before any TLS/QUIC operations
     ensure_crypto_init();
 
+    // Connecting blocks on the runtime, which panics on a runtime worker.
+    if IN_RUNTIME_CALLBACK.with(|flag| flag.get()) {
+        let message = "moq_connect cannot be called from a data, catalog or announce callback";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorUnsupported, message);
+    }
     
     if client.is_null() || url.is_null() {
         set_last_error("Client or URL is null".to_string());
@@ -2385,6 +2391,7 @@ unsafe fn moq_subscribe_announces_impl(
                     }
                 };
 
+                let _scope = RuntimeCallbackScope::enter();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     cb(
                         user_data as *mut std::ffi::c_void,
@@ -3061,6 +3068,28 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
     }
 }
 
+thread_local! {
+    // Set while a data, catalog or announce callback runs on this thread
+    static IN_RUNTIME_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as running a callback on a runtime worker, where the
+/// library must not block on the runtime (moq_connect would panic).
+struct RuntimeCallbackScope;
+
+impl RuntimeCallbackScope {
+    fn enter() -> Self {
+        IN_RUNTIME_CALLBACK.with(|flag| flag.set(true));
+        RuntimeCallbackScope
+    }
+}
+
+impl Drop for RuntimeCallbackScope {
+    fn drop(&mut self) {
+        IN_RUNTIME_CALLBACK.with(|flag| flag.set(false));
+    }
+}
+
 /// Invokes the subscriber's data callback with `buf`.
 ///
 /// The callback runs while the subscriber lock is held, and unsubscribe and
@@ -3076,6 +3105,7 @@ fn deliver_data(subscriber: &Mutex<SubscriberInner>, buf: &[u8]) {
     };
     if let Some(callback) = inner.data_callback {
         log::debug!("Invoking callback with {} bytes", buf.len());
+        let _scope = RuntimeCallbackScope::enter();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             unsafe { callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len()) };
         }));
@@ -3092,6 +3122,7 @@ fn deliver_catalog(subscriber: &Mutex<SubscriberInner>, buf: &[u8], namespace: &
         }
     };
     if inner.catalog_callback.is_some() {
+        let _scope = RuntimeCallbackScope::enter();
         parse_and_invoke_catalog_callback(buf, inner.catalog_callback, inner.user_data, namespace, track_name);
     }
 }
@@ -4871,6 +4902,34 @@ mod tests {
         }
 
         const CATALOG_JSON: &[u8] = br#"{"version":1,"streamingFormat":1,"streamingFormatVersion":"0.2","supportsDeltaUpdates":false,"commonTrackFields":{},"tracks":[]}"#;
+
+        unsafe extern "C" fn connect_from_data_callback(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+            let client = moq_client_create();
+            let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+            let result = moq_connect(client, url.as_ptr(), None, std::ptr::null_mut());
+            *(*(user_data as *const Mutex<Option<MoqResultCode>>)).lock().unwrap() = Some(result.code);
+            if !result.message.is_null() {
+                moq_free_str(result.message);
+            }
+            moq_client_destroy(client);
+        }
+
+        #[test]
+        fn test_connect_from_a_data_callback_is_refused_not_a_panic() {
+            // Data callbacks run on runtime workers, where moq_connect cannot block.
+            let seen: Arc<Mutex<Option<MoqResultCode>>> = Arc::new(Mutex::new(None));
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            {
+                let mut inner = reader_view.lock().unwrap();
+                inner.data_callback = Some(connect_from_data_callback);
+                inner.user_data = Arc::as_ptr(&seen) as usize;
+            }
+            let task = RUNTIME.spawn(async move { deliver_data(&reader_view, b"payload") });
+            let _ = RUNTIME.block_on(task);
+            assert_eq!(*seen.lock().unwrap(), Some(MoqResultCode::MoqErrorUnsupported));
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
 
         #[test]
         fn test_reader_delivers_while_subscribed() {
