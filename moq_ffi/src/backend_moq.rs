@@ -315,10 +315,17 @@ impl CallbackGate {
     /// subscriber) would never finish. The callback has been cleared before
     /// this is called, so it is not invoked again either way.
     fn wait_idle(&self) {
+        self.run_after_idle(|| ());
+    }
+
+    /// Runs `f` once no callback is running under this gate on another
+    /// thread, with the same exception as [`wait_idle`](Self::wait_idle):
+    /// from inside a library callback it runs `f` at once, without the gate.
+    fn run_after_idle<R>(&self, f: impl FnOnce() -> R) -> R {
         if IN_LIBRARY_CALLBACK.with(|depth| depth.get()) > 0 {
-            return;
+            return f();
         }
-        self.run(|| ());
+        self.run(f)
     }
 }
 
@@ -1079,12 +1086,14 @@ unsafe fn moq_connect_impl(
     inner.connect_cancel = Some(cancel);
     drop(inner); // Explicitly drop the MutexGuard
 
-    // Notify connecting state (with panic protection)
-    if let Some(callback) = connection_callback {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            callback(user_data, MoqConnectionState::MoqStateConnecting);
-        }));
-    }
+    // Notify connecting state, unless a moq_disconnect on another thread has
+    // already ended this attempt: its DISCONNECTED must stay the last callback.
+    callback_gate.run(|| {
+        let current = client_state.lock().unwrap_or_else(|p| p.into_inner()).session_generation == attempt;
+        if current {
+            invoke_connection_callback(connection_callback, user_data as usize, MoqConnectionState::MoqStateConnecting);
+        }
+    });
 
     // What must never appear in text about this session
     let url_secrets = UrlSecrets::from_url(&parsed_url);
@@ -1361,10 +1370,8 @@ unsafe fn moq_connect_impl(
             }
             drop(inner);
             
-            if let Some(callback) = connection_callback.filter(|_| !cancelled) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    callback(user_data, MoqConnectionState::MoqStateFailed);
-                }));
+            if !cancelled {
+                invoke_connection_callback(connection_callback, user_data as usize, MoqConnectionState::MoqStateFailed);
             }
             
             make_error_result(
@@ -1417,8 +1424,9 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
         drop(inner);
 
         // Notify disconnected state outside the lock, after any connection
-        // callback still running on another thread has finished
-        client_ref.callback_gate.run(|| {
+        // callback still running on another thread has finished (not waited
+        // for when this call is itself made from a callback)
+        client_ref.callback_gate.run_after_idle(|| {
             invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateDisconnected);
         });
 
@@ -5142,6 +5150,58 @@ mod tests {
             assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
             assert_eq!(message, CONNECT_CANCELLED);
             assert!(took < Duration::from_secs(5), "the cancelled connect returned after {:?}", took);
+        }
+
+        #[test]
+        fn test_two_session_end_callbacks_disconnecting_each_other_do_not_deadlock() {
+            struct Other {
+                client: std::sync::atomic::AtomicPtr<MoqClient>,
+                both_running: &'static std::sync::Barrier,
+            }
+            unsafe extern "C" fn disconnect_other(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+                if state == MoqConnectionState::MoqStateFailed {
+                    let other = &*(user_data as *const Other);
+                    other.both_running.wait();
+                    let result = moq_disconnect(other.client.load(std::sync::atomic::Ordering::SeqCst));
+                    if !result.message.is_null() {
+                        moq_free_str(result.message);
+                    }
+                }
+            }
+            let barrier: &'static std::sync::Barrier = Box::leak(Box::new(std::sync::Barrier::new(2)));
+            let mut ends = Vec::new();
+            let clients = [moq_client_create(), moq_client_create()];
+            for (index, client) in clients.iter().enumerate() {
+                // Leaked: a deadlocked callback thread would otherwise read freed memory.
+                let other: &'static Other = Box::leak(Box::new(Other {
+                    client: std::sync::atomic::AtomicPtr::new(clients[1 - index]),
+                    both_running: barrier,
+                }));
+                let mut inner = unsafe { (**client).inner.lock().unwrap() };
+                inner.connected = true;
+                inner.connection_callback = Some(disconnect_other);
+                inner.connection_user_data = other as *const Other as usize;
+                inner.session_generation += 1;
+                let generation = inner.session_generation;
+                drop(inner);
+                ends.push(unsafe { ((**client).inner.clone(), (**client).callback_gate.clone(), generation) });
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (inner, gate, generation) in ends {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default());
+                    let _ = tx.send(());
+                });
+            }
+            let deadline = Duration::from_secs(5);
+            assert!(
+                rx.recv_timeout(deadline).is_ok() && rx.recv_timeout(deadline).is_ok(),
+                "A's session-end callback disconnecting B while B's disconnects A deadlocked"
+            );
+            for client in clients {
+                unsafe { moq_client_destroy(client); }
+            }
         }
 
         #[test]

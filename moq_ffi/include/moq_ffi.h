@@ -196,8 +196,10 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  * The one call that waits for the network:
  *   moq_connect blocks until the session is established or has failed, at
  *     most 30 seconds. Call it from a background thread. Before reporting
- *     MOQ_STATE_CONNECTED it also waits for a connection callback of the
- *     same client that is still running on another thread.
+ *     MOQ_STATE_CONNECTING and MOQ_STATE_CONNECTED it also waits for a
+ *     connection callback of the same client that is still running on
+ *     another thread. A moq_disconnect from another thread (not from inside
+ *     a callback) is never followed by a callback of the attempt it ended.
  *
  * Callback threads:
  *   Connection callback: MOQ_STATE_CONNECTING, and MOQ_STATE_CONNECTED or
