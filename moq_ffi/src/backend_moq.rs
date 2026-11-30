@@ -787,7 +787,7 @@ unsafe fn moq_connect_impl(
 
     // Connecting blocks on the runtime, which panics on a runtime worker.
     if IN_RUNTIME_CALLBACK.with(|flag| flag.get()) {
-        let message = "moq_connect cannot be called from a data, catalog or announce callback";
+        let message = "moq_connect cannot be called from a data, catalog, announce or CONNECTED callback";
         set_last_error(message.to_string());
         return make_error_result(MoqResultCode::MoqErrorUnsupported, message);
     }
@@ -1093,7 +1093,9 @@ unsafe fn moq_connect_impl(
             let callback_user_data = inner.connection_user_data;
             drop(inner);
 
-            // Notify connection success outside the lock, on this (the caller's) thread
+            // Notify connection success outside the lock, on this (the caller's) thread.
+            // This runs inside block_on, where a nested moq_connect would panic.
+            let _scope = RuntimeCallbackScope::enter();
             invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateConnected);
             Ok::<(), String>(())
         })
@@ -3069,7 +3071,7 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
 }
 
 thread_local! {
-    // Set while a data, catalog or announce callback runs on this thread
+    // Set while a data, catalog, announce or CONNECTED callback runs on this thread
     static IN_RUNTIME_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
