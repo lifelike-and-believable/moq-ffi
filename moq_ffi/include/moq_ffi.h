@@ -509,10 +509,23 @@ MOQ_API MoqResult moq_publish_data(
  *       The session then ends with MOQ_STATE_FAILED and the reason "relay
  *       closed the session: TOO_MANY_REQUESTS ..."; connect again.
  *       moq_is_subscribed() tells whether the subscription is active now.
- *       Data arrives only while it is active: objects published while it was
- *       not are not delivered later, and nothing is delivered twice. Objects
- *       arrive in publish order within each active period; a new period
- *       starts with what is published after the relay accepted it.
+ *       Data arrives only while it is active, in publish order within each
+ *       active period. Every SUBSCRIBE carries the Largest Object filter
+ *       ("start after the largest object you have"), so a new period starts
+ *       with what the relay receives after it accepted the subscription, and
+ *       objects published while the subscription was not active are not
+ *       delivered later. What is not guaranteed:
+ *       - When a subscription is the first to reach a publisher (the relay
+ *         had no content of the track yet), the few objects the publisher
+ *         still holds are delivered too, in order, before the live ones: on
+ *         a local moq-relay-ietf, 7 stream objects (140 ms at 50 Hz) or the
+ *         one latest datagram, published just before the subscription.
+ *       - No object was delivered twice across unsubscribe/resubscribe or
+ *         the library's own resubscribes in tests against moq-relay-ietf
+ *         (stream and datagram), but the protocol does not promise it, and
+ *         object numbers start again when a sender restarts. A receiver that
+ *         cannot tolerate a repeated or stale object must check for it in
+ *         its own payload.
  *       The subscriber does not outlive its session: after the connection
  *       callback reported FAILED or DISCONNECTED, destroy it, and subscribe
  *       again after moq_connect().

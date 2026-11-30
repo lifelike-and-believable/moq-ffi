@@ -511,6 +511,99 @@ fn live_second_subscribe_to_a_track_is_refused() {
     });
 }
 
+/// A publisher that keeps publishing numbered payloads until stopped.
+/// Returns the stop flag, the count published so far and the thread.
+fn publish_continuously(
+    publisher: Publisher,
+    mode: MoqDeliveryMode,
+) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+    struct SendPublisher(Publisher);
+    unsafe impl Send for SendPublisher {}
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let published = std::sync::Arc::new(AtomicUsize::new(0));
+    let (stop_flag, counter, publisher) = (stop.clone(), published.clone(), SendPublisher(publisher));
+    let thread = std::thread::spawn(move || {
+        let publisher = publisher;
+        while !stop_flag.load(Ordering::SeqCst) {
+            let seq = counter.load(Ordering::SeqCst) as u32 + 1;
+            let mut data = vec![7u8; 64];
+            data[..4].copy_from_slice(&seq.to_le_bytes());
+            let result = publisher.0.publish(&data, mode);
+            if !result.message.is_null() {
+                unsafe { moq_free_str(result.message) };
+            }
+            counter.store(seq as usize, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    (stop, published, thread)
+}
+
+fn sequence_numbers(payloads: &[Vec<u8>]) -> Vec<u32> {
+    payloads.iter().map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect()
+}
+
+/// A sender publishes continuously while the receiver joins late, then
+/// leaves and rejoins twice. Nothing may arrive twice or out of order.
+fn no_duplicates_across_resubscribe(relay: Relay, mode: MoqDeliveryMode) {
+    let namespace = unique_namespace();
+    let pub_client = Client::connect(&relay, "pub");
+    let sub_client = Client::connect(&relay, "sub");
+    announce(&relay, &pub_client, &namespace);
+    let publisher = Publisher::new(&pub_client, &namespace, "primary", mode);
+    let (stop, published, thread) = publish_continuously(publisher, mode);
+
+    let mut all: Vec<u32> = Vec::new();
+    for round in 1..=3 {
+        std::thread::sleep(Duration::from_secs(1));
+        let at_subscribe = published.load(Ordering::SeqCst);
+        let subscription = Subscription::new(&sub_client, &namespace, "primary");
+        assert!(subscription.wait_active(RESUBSCRIBE), "subscription {} was not accepted", round);
+        std::thread::sleep(Duration::from_millis(1500));
+        if round == 2 {
+            describe(&relay, unsafe { moq_unsubscribe(subscription.ptr) });
+        }
+        let received = sequence_numbers(&subscription.sink.take());
+        drop(subscription);
+        println!(
+            "{:?} subscription {}: {} published when subscribing; received {} objects, first {:?}, last {:?}",
+            mode,
+            round,
+            at_subscribe,
+            received.len(),
+            received.first(),
+            received.last()
+        );
+        assert!(!received.is_empty(), "subscription {} received nothing", round);
+        assert!(received.windows(2).all(|w| w[0] < w[1]), "subscription {} out of order or repeated: {:?}", round, received);
+        all.extend(received);
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+
+    let mut sorted = all.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    println!("{:?}: {} objects received in total, {} distinct", mode, all.len(), sorted.len());
+    assert_eq!(sorted.len(), all.len(), "an object was delivered twice across resubscribes");
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_stream_no_duplicates_across_resubscribe() {
+    bounded("live_stream_no_duplicates_across_resubscribe", |relay| {
+        no_duplicates_across_resubscribe(relay, MoqDeliveryMode::MoqDeliveryStream)
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_datagram_no_duplicates_across_resubscribe() {
+    bounded("live_datagram_no_duplicates_across_resubscribe", |relay| {
+        no_duplicates_across_resubscribe(relay, MoqDeliveryMode::MoqDeliveryDatagram)
+    });
+}
+
 /// The longest the library waits between subscribe attempts, with margin.
 const RESUBSCRIBE: Duration = Duration::from_secs(8);
 

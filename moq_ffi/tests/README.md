@@ -36,6 +36,9 @@ the full URL are never printed.
 STREAM and DATAGRAM publish/subscribe deliver byte-exact payloads on a fresh
 namespace per run; two namespaces stay isolated; an oversized datagram is
 refused while the track keeps delivering; unsubscribe then resubscribe;
+a second subscriber for the same track is refused; with a sender publishing
+continuously, a receiver that joins late and resubscribes twice gets every
+object once and in order (stream and datagram);
 a subscriber started 2 s before the announce is accepted once the track is
 published and then receives everything; a sender that is replaced, or that
 recreates its publisher, is picked up again without repeats; an announce

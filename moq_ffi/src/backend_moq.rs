@@ -3182,6 +3182,26 @@ async fn keep_subscribed<A, Fut>(
     }
 }
 
+/// Parameters of every SUBSCRIBE: the Largest Object filter (draft-18 section
+/// 5.1.2), "start after the largest object you have". Without a filter a
+/// subscription is unfiltered, and a relay may hand a new subscription what
+/// it still holds: moq-relay-ietf delivers the track's latest datagram again
+/// on every resubscribe.
+#[cfg(feature = "with_moq_draft18")]
+fn subscribe_params() -> moq::coding::KeyValuePairs {
+    let mut params = moq::coding::KeyValuePairs::default();
+    let filter = moq::message::SubscriptionFilter {
+        filter_type: moq::message::FilterType::LargestObject,
+        start_location: None,
+        end_group_id: None,
+    };
+    if let Err(e) = params.set_subscription_filter(&filter) {
+        // Not reachable for this fixed filter; an unfiltered subscribe still works.
+        log::error!("Failed to encode the subscription filter: {}", e);
+    }
+    params
+}
+
 /// One SUBSCRIBE: waits for the relay's answer, then delivers the track's
 /// objects until the subscription ends. Dropping the future (task abort)
 /// drops the subscription, which sends UNSUBSCRIBE.
@@ -3196,7 +3216,7 @@ async fn subscribe_once(
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
     let (writer, reader) = serve::Track::new(namespace.clone(), track_name).produce();
-    let subscription = match subscriber.subscribe_open(writer).await {
+    let subscription = match subscriber.subscribe_open_with_params(writer, subscribe_params()).await {
         Ok(subscription) => subscription,
         // Local refusal: the subscription this handle's track had before
         // (unsubscribed or destroyed a moment ago) is still being torn down.
@@ -5771,6 +5791,19 @@ mod tests {
             unsafe { moq_subscriber_destroy(second); }
             assert!(session.register_track(&ns, "primary").is_some(), "track still claimed after moq_subscriber_destroy");
             unsafe { moq_subscriber_destroy(first); }
+        }
+
+        #[test]
+        fn test_subscribe_asks_for_objects_after_the_largest() {
+            let filter = subscribe_params().subscription_filter().unwrap();
+            assert_eq!(
+                filter,
+                Some(moq::message::SubscriptionFilter {
+                    filter_type: moq::message::FilterType::LargestObject,
+                    start_location: None,
+                    end_group_id: None,
+                })
+            );
         }
 
         #[test]
