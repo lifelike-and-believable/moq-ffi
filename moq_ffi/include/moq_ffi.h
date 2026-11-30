@@ -318,10 +318,17 @@ MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
  * @param delivery_mode Delivery mode (datagram or stream)
  * @return Result of the publish operation
  *
- * @note Datagram mode: each payload must fit in one QUIC datagram. The limit
- *       depends on the path MTU (1150 bytes fitted and 1200 did not on a local
- *       Draft 18 relay). A larger payload still returns MOQ_OK but ends delivery
- *       of the track to its subscribers.
+ * @note Datagram mode: each payload must fit in one QUIC datagram, minus the
+ *       MoQ datagram header. Draft 18: a larger payload is refused with
+ *       MOQ_ERROR_INVALID_ARGUMENT (message and moq_last_error() give the size
+ *       and the limit) and the track keeps working. The limit is 1127 bytes,
+ *       what every QUIC path carries after QUIC, WebTransport and MoQ headers,
+ *       or less if the connection to the relay allows less. It is not raised
+ *       when the connection allows more, because the relay's connections to
+ *       subscribers may not, and one oversized datagram ends the track for a
+ *       subscriber. Larger payloads need stream mode. Draft 07 and
+ *       Draft 14 builds do not check: an oversized payload returns MOQ_OK but
+ *       ends delivery of the track to its subscribers.
  */
 MOQ_API MoqResult moq_publish_data(
     MoqPublisher* publisher,

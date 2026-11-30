@@ -142,6 +142,9 @@ struct ClientInner {
     announce_user_data: usize,
     // Handle to announce listener task
     announce_task: Option<tokio::task::JoinHandle<()>>,
+    // WebTransport session handle, used to size datagrams
+    #[cfg(feature = "with_moq_draft18")]
+    datagram_session: Option<web_transport_quinn::Session>,
     // Bumped by every successful connect, disconnect and destroy, so a session
     // run task only reports the end of the session it was started for
     session_generation: u64,
@@ -208,6 +211,10 @@ fn report_session_end(
             inner.publisher = None;
             inner.subscriber = None;
             inner.announced_namespaces.clear();
+            #[cfg(feature = "with_moq_draft18")]
+            {
+                inner.datagram_session = None;
+            }
             // This is the run task's own handle; dropping it only detaches.
             inner.session_task = None;
             (inner.connection_callback, inner.connection_user_data)
@@ -246,6 +253,9 @@ struct PublisherInner {
     track_name: String,
     mode: PublisherMode,
     group_id_counter: std::sync::atomic::AtomicU64,
+    // Datagram mode: the session whose limit each payload must fit
+    #[cfg(feature = "with_moq_draft18")]
+    datagram_session: Option<web_transport_quinn::Session>,
 }
 
 #[repr(C)]
@@ -435,6 +445,74 @@ fn parse_track_namespace(namespace: &str) -> Result<TrackNamespace, String> {
     Ok(TrackNamespace::from_utf8_path(namespace))
 }
 
+/// Bytes a MoQ object datagram adds in front of its payload, at most.
+///
+/// Worst case: the largest Track Alias and Object ID (the relay re-encodes
+/// each datagram with its own alias for every subscriber).
+#[cfg(feature = "with_moq_draft18")]
+fn moq_datagram_header_len() -> usize {
+    use moq::coding::Encode;
+    let datagram = moq::data::Datagram {
+        datagram_type: moq::data::DatagramType::ObjectIdPayload,
+        track_alias: u64::MAX,
+        group_id: 0,
+        object_id: Some(u64::MAX),
+        publisher_priority: Some(0),
+        extension_headers: None,
+        status: None,
+        payload: Some(bytes::Bytes::from_static(&[0])),
+    };
+    let mut buf = bytes::BytesMut::new();
+    match datagram.encode(&mut buf) {
+        Ok(()) => buf.len() - 1,
+        // Not reachable for this fixed datagram; refuse nothing on its account.
+        Err(_) => 0,
+    }
+}
+
+/// WebTransport datagram size every QUIC path carries.
+///
+/// The relay forwards each datagram over its own connection to every
+/// subscriber, whose limit the publisher cannot see and which can be smaller
+/// than the publisher's (on a local relay the publisher's grew to 1413 bytes
+/// by path MTU discovery while a 1200-byte datagram still could not reach the
+/// subscriber, and one such datagram ends the track for that subscriber).
+/// QUIC guarantees 1200-byte packets; from those subtract the largest short
+/// header (1 + 20-byte connection ID + 4-byte packet number), the AEAD tag
+/// (16), the DATAGRAM frame type and length (3) and the WebTransport session
+/// ID prefix (at most 8).
+#[cfg(feature = "with_moq_draft18")]
+const PORTABLE_WT_DATAGRAM_SIZE: usize = 1200 - 25 - 16 - 3 - 8;
+
+/// Checks that a payload fits in one datagram. `max_datagram_size` is what the
+/// WebTransport session can carry (None: the peer does not accept datagrams);
+/// the limit is never above what every path can carry.
+#[cfg(feature = "with_moq_draft18")]
+fn check_datagram_payload(payload_len: usize, max_datagram_size: Option<usize>) -> Result<(), String> {
+    let max_datagram_size = max_datagram_size
+        .ok_or_else(|| "Relay connection does not accept datagrams".to_string())?;
+    let limit = max_datagram_size
+        .min(PORTABLE_WT_DATAGRAM_SIZE)
+        .saturating_sub(moq_datagram_header_len());
+    if payload_len > limit {
+        return Err(format!(
+            "Payload of {} bytes exceeds the datagram limit of {} bytes; use stream mode",
+            payload_len, limit
+        ));
+    }
+    Ok(())
+}
+
+/// Largest datagram the WebTransport session can carry now, or None if the
+/// peer does not accept datagrams. Checks quinn first: web-transport-quinn's
+/// own max_datagram_size() panics when datagrams are unsupported.
+#[cfg(feature = "with_moq_draft18")]
+fn session_max_datagram_size(session: &web_transport_quinn::Session) -> Option<usize> {
+    let connection: &web_transport_quinn::quinn::Connection = session;
+    connection.max_datagram_size()?;
+    Some(session.max_datagram_size())
+}
+
 /// Parses a namespace and checks the Full Track Name it forms with `track_name`.
 #[cfg(feature = "with_moq_draft18")]
 fn parse_full_track_name(namespace: &str, track_name: &str) -> Result<TrackNamespace, String> {
@@ -515,6 +593,8 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 announce_callback: None,
                 announce_user_data: 0,
                 announce_task: None,
+                #[cfg(feature = "with_moq_draft18")]
+                datagram_session: None,
                 session_generation: 0,
             })),
             callback_gate: Arc::new(CallbackGate::default()),
@@ -560,6 +640,10 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
                 inner.session = None;
                 inner.connected = false;
                 inner.url = None;
+                #[cfg(feature = "with_moq_draft18")]
+                {
+                    inner.datagram_session = None;
+                }
             }
             // Wait for a connection callback still running on another thread
             client_box.callback_gate.run(|| ());
@@ -867,6 +951,8 @@ unsafe fn moq_connect_impl(
         #[cfg(not(feature = "with_moq_draft18"))]
         let wt_session = web_transport::Session::from(wt_session_quinn);
         #[cfg(feature = "with_moq_draft18")]
+        let datagram_session = wt_session_quinn.clone();
+        #[cfg(feature = "with_moq_draft18")]
         let wt_session = moq::session::transport::Session::from(wt_session_quinn);
 
         log::info!("WebTransport session established to {}", url_str_clone);
@@ -896,6 +982,10 @@ unsafe fn moq_connect_impl(
             inner.publisher = Some(publisher);
             inner.subscriber = Some(subscriber);
             inner.connected = true;
+            #[cfg(feature = "with_moq_draft18")]
+            {
+                inner.datagram_session = Some(datagram_session);
+            }
             inner.session_generation += 1;
 
             // Spawn task to run the session; it reports the session's end
@@ -1013,6 +1103,10 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
         inner.announced_namespaces.clear();
         inner.connected = false;
         inner.url = None;
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            inner.datagram_session = None;
+        }
 
         let callback = inner.connection_callback;
         let callback_user_data = inner.connection_user_data;
@@ -1380,6 +1474,12 @@ unsafe fn moq_create_publisher_ex_impl(
         }
     };
 
+    #[cfg(feature = "with_moq_draft18")]
+    let datagram_session = match delivery_mode {
+        MoqDeliveryMode::MoqDeliveryDatagram => inner.datagram_session.clone(),
+        MoqDeliveryMode::MoqDeliveryStream => None,
+    };
+
     drop(inner);
 
     // Create publisher
@@ -1389,6 +1489,8 @@ unsafe fn moq_create_publisher_ex_impl(
             track_name: track_name_str.clone(),
             mode,
             group_id_counter: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "with_moq_draft18")]
+            datagram_session,
         })),
     };
 
@@ -1502,6 +1604,9 @@ unsafe fn moq_publish_data_impl(
     
     // Get counter value before borrowing mode
     let counter_val = inner.group_id_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    #[cfg(feature = "with_moq_draft18")]
+    let datagram_limit = inner.datagram_session.as_ref().and_then(session_max_datagram_size);
     
     // Publish data based on mode
     // Following moq-pub pattern: use subgroups.append() then subgroup.write()
@@ -1524,6 +1629,14 @@ unsafe fn moq_publish_data_impl(
                 status: moq::data::ObjectStatus::Object,
                 payload: data_bytes,
             };
+
+            // A datagram the connection cannot carry would end the track's
+            // delivery to every subscriber; refuse it instead.
+            #[cfg(feature = "with_moq_draft18")]
+            if let Err(e) = check_datagram_payload(data_len, datagram_limit) {
+                set_last_error(e.clone());
+                return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &e);
+            }
 
             #[cfg(feature = "with_moq_draft18")]
             let datagram = serve::Datagram {
@@ -4295,6 +4408,34 @@ mod tests {
             take_message(result);
             assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0, "disconnect called a stale callback");
             unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_datagram_header_len_is_worst_case() {
+            // type (1) + Track Alias (9) + Group ID 0 (1) + Object ID (9) + priority (1)
+            assert_eq!(moq_datagram_header_len(), 21);
+        }
+
+        #[test]
+        fn test_datagram_payload_limit() {
+            let header = moq_datagram_header_len();
+            let max = 1100;
+            assert!(check_datagram_payload(0, Some(max)).is_ok());
+            assert!(check_datagram_payload(max - header, Some(max)).is_ok());
+
+            let err = check_datagram_payload(max - header + 1, Some(max)).unwrap_err();
+            assert!(err.contains(&(max - header + 1).to_string()), "{}", err);
+            assert!(err.contains(&(max - header).to_string()), "{}", err);
+
+            // A connection that allows more is still capped at what every path carries.
+            let portable = PORTABLE_WT_DATAGRAM_SIZE - header;
+            assert_eq!(portable, 1127);
+            assert!(check_datagram_payload(portable, Some(1400)).is_ok());
+            let err = check_datagram_payload(portable + 1, Some(1400)).unwrap_err();
+            assert!(err.contains("1127"), "{}", err);
+
+            let err = check_datagram_payload(10, None).unwrap_err();
+            assert!(err.to_lowercase().contains("datagram"), "{}", err);
         }
 
         #[test]
