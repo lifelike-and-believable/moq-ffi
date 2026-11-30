@@ -164,7 +164,7 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *   moq_init, moq_client_create, moq_announce_namespace,
  *   moq_create_publisher, moq_create_publisher_ex, moq_publisher_destroy,
  *   moq_publish_data, moq_subscribe, moq_subscribe_catalog,
- *   moq_subscribe_announces, moq_is_connected, moq_is_subscribed,
+ *   moq_is_connected, moq_is_subscribed,
  *   moq_free_str, moq_version, moq_last_error.
  *   They take short internal locks and start background work. Against a
  *   relay that had stopped answering, each returned in about 0.1 ms or less
@@ -178,10 +178,11 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *     wait while that subscriber's data (or catalog) callback is running on
  *     a library thread: at most the duration of one callback invocation.
  *     They do not wait for the relay to acknowledge the unsubscribe.
- *   moq_disconnect, moq_client_destroy
- *     wait while a connection callback of that client is running on another
- *     thread: at most the duration of one callback invocation. They do not
- *     wait for the connection to close: the close is sent in the background.
+ *   moq_disconnect, moq_client_destroy, moq_subscribe_announces
+ *     wait while a connection or announce callback of that client is
+ *     running on another thread: at most the duration of one callback
+ *     invocation. Disconnect and destroy do not wait for the connection to
+ *     close: the close is sent in the background.
  *     moq_disconnect also invokes the connection callback
  *     (MOQ_STATE_DISCONNECTED) on the calling thread.
  *   Keep callbacks short (hand the work to your own thread or queue) and
@@ -192,6 +193,9 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *   invocation already running on another thread may still be finishing
  *   when the call returns; do not free what that callback uses until it is
  *   known to have returned, or make the call from your own thread instead.
+ *   In particular, moq_disconnect called from inside a callback may run its
+ *   MOQ_STATE_DISCONNECTED callback at the same time as another connection
+ *   callback of the same client that is executing on another thread.
  *
  * The one call that waits for the network:
  *   moq_connect blocks until the session is established or has failed, at

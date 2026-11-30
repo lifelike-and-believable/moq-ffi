@@ -1116,6 +1116,7 @@ unsafe fn moq_connect_impl(
     // blocked: from here on only these clones are used, never `client`.
     let client_state = client_ref.inner.clone();
     let callback_gate = client_ref.callback_gate.clone();
+    let callback_gate_for_failure = callback_gate.clone();
     let cancel = tokio::sync::watch::Sender::new(false);
     let mut cancelled = cancel.subscribe();
     inner.connect_cancel = Some(cancel);
@@ -1404,9 +1405,22 @@ unsafe fn moq_connect_impl(
                 inner.connection_user_data = 0;
             }
             drop(inner);
+
+            #[cfg(test)]
+            tests::before_connect_failure_report();
             
+            // Under the gate, and only while the attempt is still current: a
+            // moq_disconnect or moq_client_destroy that got in after the lock
+            // above was released either sees this callback running and waits,
+            // or has moved the generation on and nothing is reported.
             if !cancelled {
-                invoke_connection_callback(connection_callback, user_data as usize, MoqConnectionState::MoqStateFailed);
+                callback_gate_for_failure.run(|| {
+                    let current =
+                        client_state.lock().unwrap_or_else(|p| p.into_inner()).session_generation == attempt;
+                    if current {
+                        invoke_connection_callback(connection_callback, user_data as usize, MoqConnectionState::MoqStateFailed);
+                    }
+                });
             }
             
             make_error_result(
@@ -2563,7 +2577,13 @@ pub unsafe extern "C" fn moq_subscribe_announces(
     user_data: *mut std::ffi::c_void,
 ) -> MoqResult {
     std::panic::catch_unwind(|| {
-        moq_subscribe_announces_impl(client, callback, user_data)
+        let result = moq_subscribe_announces_impl(client, callback, user_data);
+        if !client.is_null() {
+            // The callback this call replaced or removed may still be running
+            // on a library thread; it is not invoked again after this.
+            (*client).callback_gate.wait_idle();
+        }
+        result
     }).unwrap_or_else(|_| {
         log::error!("Panic in moq_subscribe_announces");
         make_error_result(
@@ -2631,6 +2651,8 @@ unsafe fn moq_subscribe_announces_impl(
 
     // Clone what we need for the async task
     let client_inner = client_ref.inner.clone();
+    let callback_gate = client_ref.callback_gate.clone();
+    let session_generation = inner.session_generation;
 
     // Spawn task to listen for announces
     let announce_task = RUNTIME.spawn(async move {
@@ -2654,38 +2676,7 @@ unsafe fn moq_subscribe_announces_impl(
             let namespace = announced.info.namespace.to_utf8_path();
             log::info!("Received namespace announcement: {}", namespace);
 
-            // Get the callback from client inner
-            let (callback, user_data) = {
-                let inner_result = client_inner.lock();
-                let inner = match inner_result {
-                    Ok(guard) => guard,
-                    Err(poisoned) => {
-                        log::warn!("Mutex poisoned in announce listener, recovering");
-                        poisoned.into_inner()
-                    }
-                };
-                (inner.announce_callback, inner.announce_user_data)
-            };
-
-            // Invoke callback if registered
-            if let Some(cb) = callback {
-                let namespace_cstr = match std::ffi::CString::new(namespace.clone()) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        log::error!("Invalid namespace string (contains null byte)");
-                        continue;
-                    }
-                };
-
-                let _scope = RuntimeCallbackScope::enter();
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cb(
-                        user_data as *mut std::ffi::c_void,
-                        namespace_cstr.as_ptr(),
-                        std::ptr::null(), // track_name is null for namespace announcements
-                    );
-                }));
-            }
+            deliver_announce(&client_inner, &callback_gate, session_generation, &namespace);
 
             // Accept the announcement (required by protocol)
             if let Err(e) = announced.ok() {
@@ -3481,6 +3472,33 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
     }
 }
 
+/// Invokes the announce callback for a namespace the session of
+/// `generation` received. Runs under the client's callback gate and reads
+/// the callback inside it, so that after moq_subscribe_announces (replace or
+/// unregister), moq_disconnect or moq_client_destroy has returned, the
+/// callback they retired is not running and is not invoked.
+fn deliver_announce(client: &Mutex<ClientInner>, gate: &CallbackGate, generation: u64, namespace: &str) {
+    let Ok(namespace) = CString::new(namespace) else {
+        log::error!("Invalid namespace string (contains null byte)");
+        return;
+    };
+    gate.run(|| {
+        let (callback, user_data) = {
+            let inner = client.lock().unwrap_or_else(|p| p.into_inner());
+            if !inner.connected || inner.session_generation != generation {
+                return;
+            }
+            (inner.announce_callback, inner.announce_user_data)
+        };
+        let Some(callback) = callback else { return };
+        let _scope = RuntimeCallbackScope::enter();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // track_name is null for namespace announcements
+            unsafe { callback(user_data as *mut std::ffi::c_void, namespace.as_ptr(), std::ptr::null()) };
+        }));
+    });
+}
+
 thread_local! {
     // Set while a data, catalog, announce or CONNECTED callback runs on this thread
     static IN_RUNTIME_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -3778,6 +3796,19 @@ pub extern "C" fn moq_last_error() -> *const c_char {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    thread_local! {
+        // Runs on the connecting thread between the failed attempt's cleanup
+        // and its FAILED report: the window another thread could act in.
+        static CONNECT_FAILURE_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_connect_failure_report() {
+        let hook = CONNECT_FAILURE_HOOK.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     /* ───────────────────────────────────────────────
      * Lifecycle Tests
@@ -5269,6 +5300,63 @@ mod tests {
                 let inner = unsafe { (*client).inner.lock().unwrap() };
                 assert!(!inner.connected && !inner.connecting && inner.url.is_none());
             }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_no_failed_callback_after_a_destroy_that_raced_the_failure() {
+            // The attempt fails; before it reports FAILED, the client is
+            // destroyed (as another thread could do at that moment).
+            let recorder = Recorder::new(false);
+            let client = moq_client_create();
+            let pointer = client as usize;
+            CONNECT_FAILURE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || unsafe { moq_client_destroy(pointer as *mut MoqClient) }));
+            });
+            let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), Some(record), &recorder as *const Recorder as *mut std::ffi::c_void) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorConnectionFailed);
+            unsafe { moq_free_str(result.message); }
+            assert_eq!(
+                recorder.states(),
+                vec![MoqConnectionState::MoqStateConnecting],
+                "FAILED was reported after moq_client_destroy had returned"
+            );
+        }
+
+        unsafe extern "C" fn count_announce(user_data: *mut std::ffi::c_void, _namespace: *const c_char, _track: *const c_char) {
+            (*(user_data as *const std::sync::atomic::AtomicUsize)).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[test]
+        fn test_no_announce_callback_after_unregister_or_disconnect() {
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            {
+                let mut state = inner.lock().unwrap();
+                state.announce_callback = Some(count_announce);
+                state.announce_user_data = &count as *const _ as usize;
+            }
+            deliver_announce(&inner, &gate, generation, "/test/ns");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // Unregistered: a listener that had already received an announce delivers nothing.
+            let result = unsafe { moq_subscribe_announces(client, None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            deliver_announce(&inner, &gate, generation, "/test/ns");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "announce callback ran after unregistering");
+
+            // Registered again, then disconnected: the old session's listener delivers nothing.
+            {
+                let mut state = inner.lock().unwrap();
+                state.announce_callback = Some(count_announce);
+                state.announce_user_data = &count as *const _ as usize;
+            }
+            unsafe { moq_disconnect(client); }
+            deliver_announce(&inner, &gate, generation, "/test/ns");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "announce callback ran after disconnect");
             unsafe { moq_client_destroy(client); }
         }
 
