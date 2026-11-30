@@ -123,18 +123,30 @@ fn describe(relay: &Relay, result: MoqResult) -> (MoqResultCode, String) {
     (result.code, message)
 }
 
-/// Connection states recorded by the connection callback.
+/// Connection states recorded by the connection callback, and the library's
+/// last error as seen inside the FAILED callback (the session-end reason).
 #[derive(Default)]
-struct States(Mutex<Vec<MoqConnectionState>>);
+struct States(Mutex<Vec<MoqConnectionState>>, Mutex<Option<String>>);
 
 impl States {
     fn list(&self) -> Vec<MoqConnectionState> {
         self.0.lock().unwrap().clone()
     }
+    /// Unsanitized: pass through a sanitizer before printing.
+    fn failure_reason(&self) -> Option<String> {
+        self.1.lock().unwrap().clone()
+    }
 }
 
 unsafe extern "C" fn on_state(user_data: *mut c_void, state: MoqConnectionState) {
-    (*(user_data as *const States)).0.lock().unwrap().push(state);
+    let states = &*(user_data as *const States);
+    states.0.lock().unwrap().push(state);
+    if state == MoqConnectionState::MoqStateFailed {
+        let ptr = moq_last_error();
+        if !ptr.is_null() {
+            *states.1.lock().unwrap() = Some(CStr::from_ptr(ptr).to_string_lossy().to_string());
+        }
+    }
 }
 
 /// A connected client; disconnects and destroys on drop. The states live in a
@@ -526,6 +538,10 @@ fn live_wrong_token_fails() {
             }
         }
         println!("wrong token: states {:?}, outcome {:?}", states.list(), outcome);
+        println!(
+            "wrong token: reason reported to the FAILED callback: {}",
+            states.failure_reason().map(|r| sanitize(&r)).unwrap_or_else(|| "(none)".to_string())
+        );
         unsafe {
             let result = moq_disconnect(ptr);
             if !result.message.is_null() {

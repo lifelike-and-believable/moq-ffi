@@ -196,6 +196,7 @@ fn report_session_end(
     gate: &CallbackGate,
     generation: u64,
     state: MoqConnectionState,
+    reason: &str,
 ) {
     gate.run(|| {
         let (callback, user_data) = {
@@ -204,7 +205,9 @@ fn report_session_end(
                 return;
             }
             inner.connected = false;
-            inner.url = None;
+            let url = inner.url.take();
+            // The callback can read why the session ended with moq_last_error()
+            set_last_error(redact_url_path(reason, url.as_deref()));
             inner.publisher = None;
             inner.subscriber = None;
             inner.announced_namespaces.clear();
@@ -220,6 +223,36 @@ fn report_session_end(
     });
 }
 
+/// Removes the URL's path from text that came from the relay or the transport,
+/// in case it echoes the path (which may be a relay token).
+fn redact_url_path(text: &str, url: Option<&str>) -> String {
+    let path = url
+        .and_then(|u| url::Url::parse(u).ok())
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+    let secret = path.trim_matches('/');
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    text.replace(path.as_str(), "<path>").replace(secret, "<path>")
+}
+
+/// Reports a session's end from an async task. The callback runs on a
+/// blocking-pool thread, not a runtime worker: a callback that reconnects
+/// calls moq_connect, which blocks on the runtime and would panic there.
+async fn report_session_end_from_task(
+    client: Arc<Mutex<ClientInner>>,
+    gate: Arc<CallbackGate>,
+    generation: u64,
+    state: MoqConnectionState,
+    reason: String,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        report_session_end(&client, &gate, generation, state, &reason);
+    })
+    .await;
+}
+
 /// Runs the MoQ session and reports its end to the client.
 async fn run_session(
     session: Session,
@@ -227,17 +260,17 @@ async fn run_session(
     gate: Arc<CallbackGate>,
     generation: u64,
 ) {
-    let state = match session.run().await {
+    let (state, reason) = match session.run().await {
         Ok(()) => {
             log::info!("MoQ session ended");
-            MoqConnectionState::MoqStateDisconnected
+            (MoqConnectionState::MoqStateDisconnected, "Session ended: closed".to_string())
         }
         Err(e) => {
             log::error!("MoQ session error: {}", e);
-            MoqConnectionState::MoqStateFailed
+            (MoqConnectionState::MoqStateFailed, format!("Session ended: {}", e))
         }
     };
-    report_session_end(&client, &gate, generation, state);
+    report_session_end_from_task(client, gate, generation, state, reason).await;
 }
 
 enum PublisherMode {
@@ -4089,7 +4122,84 @@ mod tests {
 
         fn end_session(client: *mut MoqClient, generation: u64, state: MoqConnectionState) {
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
-            report_session_end(&inner, &gate, generation, state);
+            report_session_end(&inner, &gate, generation, state, "Session ended: test");
+        }
+
+        unsafe extern "C" fn record_last_error(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+            if state == MoqConnectionState::MoqStateFailed {
+                let ptr = moq_last_error();
+                let text = if ptr.is_null() { String::new() } else { CStr::from_ptr(ptr).to_string_lossy().to_string() };
+                *(*(user_data as *const Mutex<Option<String>>)).lock().unwrap() = Some(text);
+            }
+        }
+
+        #[test]
+        fn test_session_end_reason_is_the_callbacks_last_error() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let seen: Mutex<Option<String>> = Mutex::new(None);
+            {
+                let mut inner = unsafe { (*client).inner.lock().unwrap() };
+                inner.connection_callback = Some(record_last_error);
+                inner.connection_user_data = &seen as *const _ as usize;
+                inner.url = Some("https://relay.example.com/SECRET-TOKEN".to_string());
+            }
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            // Run on another thread: the reason must be set on the callback's thread.
+            std::thread::spawn(move || {
+                report_session_end(
+                    &inner,
+                    &gate,
+                    generation,
+                    MoqConnectionState::MoqStateFailed,
+                    "Session ended: closed by peer: 3 (bad path /SECRET-TOKEN)",
+                );
+            })
+            .join()
+            .unwrap();
+            let text = seen.lock().unwrap().clone().expect("FAILED callback did not run");
+            assert_eq!(text, "Session ended: closed by peer: 3 (bad path <path>)");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        unsafe extern "C" fn reconnect_on_failed(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+            if state == MoqConnectionState::MoqStateFailed {
+                let recorder = &*(user_data as *const Recorder);
+                let client = recorder.client.load(std::sync::atomic::Ordering::SeqCst);
+                // Reconnecting blocks on the runtime; .invalid never resolves.
+                let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+                let result = moq_connect(client, url.as_ptr(), None, std::ptr::null_mut());
+                recorder.states.lock().unwrap().push(MoqConnectionState::MoqStateConnecting);
+                *recorder.connected_seen_in_callback.lock().unwrap() =
+                    Some(result.code == MoqResultCode::MoqErrorConnectionFailed);
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+        }
+
+        #[test]
+        fn test_reconnect_from_session_end_callback_works() {
+            // The session's task reports the end; a callback that reconnects
+            // (which blocks on the runtime) must not run on a runtime worker.
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            unsafe { (*client).inner.lock().unwrap().connection_callback = Some(reconnect_on_failed); }
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            let task = RUNTIME.spawn(report_session_end_from_task(
+                inner,
+                gate,
+                generation,
+                MoqConnectionState::MoqStateFailed,
+                "Session ended: test".to_string(),
+            ));
+            let _ = RUNTIME.block_on(task);
+            assert_eq!(
+                *recorder.connected_seen_in_callback.lock().unwrap(),
+                Some(true),
+                "moq_connect from the session-end callback did not return a connection failure"
+            );
+            unsafe { moq_client_destroy(client); }
         }
 
         #[test]
@@ -4132,7 +4242,7 @@ mod tests {
             let (client, generation) = connected_client(&recorder);
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
             unsafe { moq_client_destroy(client); }
-            report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed);
+            report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test");
             assert!(recorder.states().is_empty());
         }
 
@@ -4166,7 +4276,7 @@ mod tests {
             unsafe { (*client).inner.lock().unwrap().connection_callback = Some(slow); }
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
             let ender = std::thread::spawn(move || {
-                report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed);
+                report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test");
             });
             while !ENTERED.load(std::sync::atomic::Ordering::SeqCst) && !ender.is_finished() {
                 std::thread::yield_now();

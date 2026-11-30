@@ -220,7 +220,14 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  *       closed it, network lost, token expired) the callback receives
  *       MOQ_STATE_FAILED (session error) or MOQ_STATE_DISCONNECTED (clean close)
  *       on a library thread, and moq_is_connected() returns false; call
- *       moq_connect() again to reconnect. moq_disconnect() reports
+ *       moq_connect() again to reconnect (allowed from inside the callback).
+ *       Inside that callback, and only there, moq_last_error() returns why the
+ *       session ended, as "Session ended: <transport or relay error>", e.g. the
+ *       close code and reason the relay gave. A relay may accept the connection
+ *       and then end the session because the token in the URL path is missing,
+ *       wrong or expired: that arrives as CONNECTED followed by FAILED, and the
+ *       reason is the only way to tell it from a network loss. The text never
+ *       contains the URL path. moq_disconnect() reports
  *       MOQ_STATE_DISCONNECTED once and suppresses any later session-end report.
  *       Callbacks run without internal locks held and may call into the library;
  *       moq_disconnect() and moq_client_destroy() called from another thread wait
