@@ -282,10 +282,14 @@ void test_track_info_parsing() {
 int main() {
     TEST_INIT();
 
+    if (!test_relay_configured("test_catalog_integration")) {
+        return 0;
+    }
+
     cout << "======================================" << endl;
     cout << "  MoQ FFI Catalog Integration Tests  " << endl;
     cout << "======================================" << endl;
-    cout << "Relay: " << CLOUDFLARE_RELAY_URL << endl;
+    cout << "Relay: " << test_relay_display() << endl;
 
     test_catalog_subscription();
     test_track_announce_subscription();

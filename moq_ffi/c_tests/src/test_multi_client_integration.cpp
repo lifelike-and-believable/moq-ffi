@@ -369,10 +369,14 @@ void test_client_isolation() {
 int main() {
     TEST_INIT();
 
+    if (!test_relay_configured("test_multi_client_integration")) {
+        return 0;
+    }
+
     cout << "===========================================" << endl;
     cout << "  MoQ FFI Multi-Client Integration Tests  " << endl;
     cout << "===========================================" << endl;
-    cout << "Relay: " << CLOUDFLARE_RELAY_URL << endl;
+    cout << "Relay: " << test_relay_display() << endl;
 
     test_multiple_clients_concurrent();
     test_cross_client_pubsub();

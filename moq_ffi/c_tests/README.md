@@ -131,8 +131,12 @@ Some connection tests will attempt to connect to the Cloudflare relay but will p
 
 ### Integration Tests (Network Required)
 
-Integration tests require access to the Cloudflare MoQ relay:
-- **Relay URL:** `https://draft-18.cloudflare.mediaoverquic.com` (needs a `with_moq_draft18` build)
+Integration tests run against the relay named by environment variables
+(see `moq_ffi/tests/README.md` for how to set them without echoing the token):
+- `MOQ_FFI_TEST_RELAY_URL`: relay address only, e.g. `https://draft-18.cloudflare.mediaoverquic.com` (needs a `with_moq_draft18` build)
+- `MOQ_FFI_TEST_RELAY_TOKEN` (optional): relay connection token, appended as the URL path
+- With `MOQ_FFI_TEST_RELAY_URL` unset each integration test prints `skipped: MOQ_FFI_TEST_RELAY_URL not set` and passes; the connection unit tests then try the address above without a token and pass either way
+- The tests print the relay as scheme, host and port only, never the token
 - These tests demonstrate real-world usage patterns
 - They verify end-to-end functionality
 - Tests are designed to be robust to relay unavailability

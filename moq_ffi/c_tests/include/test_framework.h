@@ -138,8 +138,23 @@ extern TestStats g_test_stats;
 void test_sleep_ms(int milliseconds);
 uint64_t test_timestamp_ms(void);
 
-/* Test configuration */
-#define CLOUDFLARE_RELAY_URL "https://draft-18.cloudflare.mediaoverquic.com"
+/* Test configuration
+ *
+ * The relay comes from the environment: MOQ_FFI_TEST_RELAY_URL (address only,
+ * e.g. https://draft-18.cloudflare.mediaoverquic.com) and the optional
+ * MOQ_FFI_TEST_RELAY_TOKEN, appended as the URL path. The URL can carry a
+ * token: print test_relay_display() instead, never the URL.
+ */
+#define TEST_RELAY_DEFAULT_URL "https://draft-18.cloudflare.mediaoverquic.com"
+/* Configured relay URL, or NULL when MOQ_FFI_TEST_RELAY_URL is unset. */
+const char* test_relay_url(void);
+/* scheme://host[:port] of the relay in use, safe to print. */
+const char* test_relay_display(void);
+/* Integration tests: true if a relay is configured; otherwise prints a
+ * "skipped" line for the named test. */
+bool test_relay_configured(const char* test_name);
+/* Configured relay, or the default address for tests that tolerate failure. */
+#define CLOUDFLARE_RELAY_URL (test_relay_url() ? test_relay_url() : TEST_RELAY_DEFAULT_URL)
 #define TEST_TIMEOUT_MS 30000
 #define SHORT_TIMEOUT_MS 5000
 
