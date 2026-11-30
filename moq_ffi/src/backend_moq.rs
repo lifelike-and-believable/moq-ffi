@@ -322,8 +322,8 @@ impl UrlSecrets {
             parts.push(query.to_string());
             for pair in query.split('&') {
                 parts.push(pair.to_string());
-                if let Some((key, value)) = pair.split_once('=') {
-                    parts.push(key.to_string());
+                // The value only: a key such as "token" is an ordinary word
+                if let Some((_key, value)) = pair.split_once('=') {
                     parts.push(value.to_string());
                 }
             }
@@ -4815,6 +4815,9 @@ mod tests {
             assert_eq!(secrets.redact("bad path /v1/TOKEN-abc123"), "bad path /<redacted>");
             assert_eq!(secrets.redact("query key=QUERYSECRET&x=1 refused"), "query <redacted> refused");
             assert_eq!(secrets.redact("value QUERYSECRET"), "value <redacted>");
+            // A query key is an ordinary word, not a secret.
+            let keyed = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/?token=QUERYSECRET").unwrap());
+            assert_eq!(keyed.redact("malformed auth token QUERYSECRET"), "malformed auth token <redacted>");
             assert_eq!(secrets.redact("login PASSWORD1"), "login <redacted>");
             // Short parts ("v1", "x", "1") are left alone: redacting them would garble the text.
             assert_eq!(secrets.redact("moqt v1 code=1 x"), "moqt v1 code=1 x");
