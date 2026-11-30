@@ -88,8 +88,9 @@ fn display_address(base: &str) -> String {
     }
 }
 
-/// Runs `body` on its own thread and fails the test if it takes longer than
-/// TEST_TIMEOUT. A panic message from the body is passed on.
+/// Runs `body` on its own thread. A panic message from the body is passed
+/// on; a body that takes longer than TEST_TIMEOUT ends the whole test
+/// process with a failure.
 fn bounded(test: &'static str, body: impl FnOnce(Relay) + Send + 'static) {
     let Some(relay) = Relay::from_env(test) else { return };
     let _ = moq_init();
@@ -101,7 +102,12 @@ fn bounded(test: &'static str, body: impl FnOnce(Relay) + Send + 'static) {
     match rx.recv_timeout(TEST_TIMEOUT) {
         Ok(Ok(())) => println!("{}: passed", test),
         Ok(Err(panic)) => std::panic::resume_unwind(panic),
-        Err(_) => panic!("{}: did not finish within {:?}", test, TEST_TIMEOUT),
+        Err(_) => {
+            // The body is still running and cannot be stopped; letting the
+            // next test start beside it would mix their output and sessions.
+            eprintln!("{}: did not finish within {:?}; ending the test process", test, TEST_TIMEOUT);
+            std::process::exit(1);
+        }
     }
 }
 
