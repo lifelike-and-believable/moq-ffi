@@ -347,6 +347,17 @@ MOQ_API MoqResult moq_connect(
  * Disconnect from the MoQ relay
  * @param client Client handle
  * @return Result of the disconnection
+ *
+ * @note Draft 18: closes the WebTransport session (code 0). The close is sent
+ *       in the background; the call does not wait for the relay. Everything
+ *       that belonged to the session stops with it: its subscribers report
+ *       moq_is_subscribed() false ("session ended") and receive no more
+ *       data, its publishers fail with MOQ_ERROR_NOT_CONNECTED, its
+ *       announced namespaces and announce listener are forgotten. Those
+ *       handles still have to be destroyed. moq_client_destroy() does the
+ *       same without the MOQ_STATE_DISCONNECTED callback.
+ * @note Draft 07 and Draft 14: the session's task is aborted and the handles
+ *       are dropped, which ends the connection once nothing else holds it.
  */
 MOQ_API MoqResult moq_disconnect(MoqClient* client);
 
@@ -457,6 +468,10 @@ MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
  *       returns MOQ_ERROR_CONNECTION_FAILED with the relay's reason
  *       ("Relay refused the namespace: ..." or "The namespace ended: ...").
  *       The session itself may still be connected; check moq_is_connected().
+ *       After moq_disconnect(), or once the publisher's session has ended, it
+ *       returns MOQ_ERROR_NOT_CONNECTED ("Not connected: the publisher's
+ *       session has ended"); a publisher does not outlive its session, so
+ *       destroy it and create a new one after connecting again.
  * @note Datagram mode: each payload must fit in one QUIC datagram, minus the
  *       MoQ datagram header. Draft 18: a larger payload is refused with
  *       MOQ_ERROR_INVALID_ARGUMENT (message and moq_last_error() give the size
