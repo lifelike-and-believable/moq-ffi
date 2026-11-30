@@ -283,6 +283,19 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  * @param user_data User context pointer passed to callbacks
  * @return Result of the connection attempt
  * 
+ * @note One session per client. On a client that is connected, or on which
+ *       another moq_connect() is still running, the call returns
+ *       MOQ_ERROR_INTERNAL ("Client is already connected or connecting; call
+ *       moq_disconnect first") without invoking the callback or changing
+ *       anything. After a failed attempt, or after the session ended, the
+ *       same client may connect again.
+ * @note moq_disconnect() or moq_client_destroy() from another thread during
+ *       an attempt cancels it: MOQ_STATE_DISCONNECTED is the last callback and
+ *       moq_connect() returns MOQ_ERROR_CONNECTION_FAILED "Connect cancelled by
+ *       moq_disconnect" when the attempt completes or times out (it is not
+ *       interrupted early). Do not destroy the client before moq_connect()
+ *       has returned.
+ * @note An invalid URL is rejected before the callback is stored or invoked.
  * @note The build's draft must match the relay's; moq_version() names it.
  * @note connection_callback: CONNECTING, then CONNECTED or FAILED, run on the
  *       calling thread. If an established session later ends on its own (relay

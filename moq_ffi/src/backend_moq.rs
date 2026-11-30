@@ -60,6 +60,9 @@ use moq::session::transport::quinn as web_transport_quinn;
 #[cfg(feature = "with_moq_draft07")]
 use moq_catalog_draft07 as moq_catalog;
 
+/// moq_connect's error when moq_disconnect ended the attempt.
+const CONNECT_CANCELLED: &str = "Connect cancelled by moq_disconnect";
+
 // Timeout configuration for async operations
 // These timeouts prevent operations from hanging indefinitely
 const CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -149,7 +152,9 @@ struct ClientInner {
     // State shared with the current session's background tasks
     #[cfg(feature = "with_moq_draft18")]
     session_shared: Option<Arc<SessionShared>>,
-    // Bumped by every successful connect, disconnect and destroy, so a session
+    // A moq_connect is in progress on this client
+    connecting: bool,
+    // Bumped by every connect attempt, disconnect and destroy, so a session
     // run task only reports the end of the session it was started for
     session_generation: u64,
 }
@@ -745,6 +750,7 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 datagram_session: None,
                 #[cfg(feature = "with_moq_draft18")]
                 session_shared: None,
+                connecting: false,
                 session_generation: 0,
             })),
             callback_gate: Arc::new(CallbackGate::default()),
@@ -910,6 +916,31 @@ unsafe fn moq_connect_impl(
         }
     }
 
+    // Parse URL (before anything is stored or any callback fires)
+    let parsed_url = match url::Url::parse(&url_str) {
+        Ok(u) => u,
+        Err(e) => {
+            set_last_error(format!("Failed to parse URL: {}", e));
+            return make_error_result(
+                MoqResultCode::MoqErrorInvalidArgument,
+                "Invalid URL format",
+            );
+        }
+    };
+
+    // One session per client at a time. A second connect would otherwise
+    // replace the callback and URL of the session that is still running.
+    if inner.connected || inner.connecting {
+        let message = "Client is already connected or connecting; call moq_disconnect first";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorInternal, message);
+    }
+    inner.connecting = true;
+    // This attempt's generation: moq_disconnect or moq_client_destroy during
+    // the attempt moves it on, which cancels the attempt.
+    inner.session_generation += 1;
+    let attempt = inner.session_generation;
+
     // Store connection callback
     inner.connection_callback = connection_callback;
     inner.connection_user_data = user_data as usize;
@@ -928,23 +959,6 @@ unsafe fn moq_connect_impl(
             callback(user_data, MoqConnectionState::MoqStateConnecting);
         }));
     }
-
-    // Parse URL
-    let parsed_url = match url::Url::parse(&url_str) {
-        Ok(u) => u,
-        Err(e) => {
-            set_last_error(format!("Failed to parse URL: {}", e));
-            if let Some(callback) = connection_callback {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    callback(user_data, MoqConnectionState::MoqStateFailed);
-                }));
-            }
-            return make_error_result(
-                MoqResultCode::MoqErrorInvalidArgument,
-                "Invalid URL format",
-            );
-        }
-    };
 
     #[cfg(feature = "with_moq_draft18")]
     let url_for_log = url_for_log(&parsed_url);
@@ -1122,6 +1136,13 @@ unsafe fn moq_connect_impl(
             // Store session and publisher/subscriber
             let mut inner = client_inner.lock()
                 .map_err(|e| format!("Failed to lock client mutex: {}", e))?;
+            if inner.session_generation != attempt {
+                // The caller disconnected or destroyed the client meanwhile.
+                #[cfg(feature = "with_moq_draft18")]
+                datagram_session.close(0, b"disconnect");
+                return Err(CONNECT_CANCELLED.to_string());
+            }
+            inner.connecting = false;
             inner.publisher = Some(publisher);
             inner.subscriber = Some(subscriber);
             inner.connected = true;
@@ -1130,7 +1151,6 @@ unsafe fn moq_connect_impl(
                 inner.datagram_session = Some(datagram_session.clone());
                 inner.session_shared = Some(SessionShared::new());
             }
-            inner.session_generation += 1;
 
             // Spawn task to run the session; it reports the session's end
             let task = RUNTIME.spawn(run_session(
@@ -1185,13 +1205,19 @@ unsafe fn moq_connect_impl(
                     poisoned.into_inner()
                 }
             };
-            inner.connected = false;
-            inner.url = None;
-            inner.connection_callback = None;
-            inner.connection_user_data = 0;
+            inner.connecting = false;
+            // Cancelled by moq_disconnect or moq_client_destroy: the state is
+            // no longer this attempt's, and DISCONNECTED was the last callback.
+            let cancelled = inner.session_generation != attempt;
+            if !cancelled {
+                inner.connected = false;
+                inner.url = None;
+                inner.connection_callback = None;
+                inner.connection_user_data = 0;
+            }
             drop(inner);
             
-            if let Some(callback) = connection_callback {
+            if let Some(callback) = connection_callback.filter(|_| !cancelled) {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     callback(user_data, MoqConnectionState::MoqStateFailed);
                 }));
@@ -4734,6 +4760,54 @@ mod tests {
             .unwrap();
             let text = seen.lock().unwrap().clone().expect("FAILED callback did not run");
             assert_eq!(text, "Session ended: closed by peer: 3 (bad path <path>)");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_connect_on_a_connected_client_is_refused_and_changes_nothing() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let other = Recorder::new(false);
+            let url = CString::new("https://other.example.com/OTHER-TOKEN").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), Some(record), &other as *const Recorder as *mut std::ffi::c_void) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInternal);
+            let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(result.message); }
+            assert!(message.contains("already connected"), "{}", message);
+            assert!(other.states().is_empty(), "the refused connect invoked its callback");
+            {
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(inner.connected);
+                assert_eq!(inner.session_generation, generation);
+                assert_eq!(inner.url.as_deref(), Some("https://relay.example.com/TOKEN"));
+                assert_eq!(inner.connection_user_data, &recorder as *const Recorder as usize);
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_connect_while_another_connect_runs_is_refused() {
+            let client = moq_client_create();
+            unsafe { (*client).inner.lock().unwrap().connecting = true; }
+            let url = CString::new("https://relay.example.com").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInternal);
+            unsafe { moq_free_str(result.message); }
+            unsafe { (*client).inner.lock().unwrap().connecting = false; }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_failed_connect_leaves_the_client_reusable() {
+            let client = moq_client_create();
+            let url = CString::new("https://moq-ffi-test.invalid:4443/TOKEN").unwrap();
+            for _ in 0..2 {
+                let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+                assert_eq!(result.code, MoqResultCode::MoqErrorConnectionFailed);
+                unsafe { moq_free_str(result.message); }
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(!inner.connecting && !inner.connected && inner.url.is_none());
+            }
             unsafe { moq_client_destroy(client); }
         }
 
