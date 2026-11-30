@@ -54,12 +54,9 @@ use moq::coding::Tuple as TrackNamespace;
 #[cfg(feature = "with_moq_draft18")]
 use moq::session::transport::quinn as web_transport_quinn;
 
-// Import the appropriate moq-catalog version based on feature flags.
-// Draft 18 uses the crates.io catalog crate: the catalog is JSON carried in
-// objects, independent of the transport draft.
-#[cfg(any(feature = "with_moq", feature = "with_moq_draft18"))]
-use moq_catalog;
-
+// moq-catalog: with_moq and with_moq_draft18 use the crates.io crate
+// directly (the catalog is JSON carried in objects, independent of the
+// transport draft); draft 07 renames its git copy to the same name.
 #[cfg(feature = "with_moq_draft07")]
 use moq_catalog_draft07 as moq_catalog;
 
