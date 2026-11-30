@@ -139,7 +139,7 @@ void test_sleep_ms(int milliseconds);
 uint64_t test_timestamp_ms(void);
 
 /* Test configuration */
-#define CLOUDFLARE_RELAY_URL "https://relay.cloudflare.mediaoverquic.com"
+#define CLOUDFLARE_RELAY_URL "https://draft-18.cloudflare.mediaoverquic.com"
 #define TEST_TIMEOUT_MS 30000
 #define SHORT_TIMEOUT_MS 5000
 

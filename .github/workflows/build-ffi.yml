@@ -44,19 +44,20 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Build (Release, with_moq_draft07)
+      # --locked: Cargo.lock pins dependency versions that still build with Rust 1.87.0
+      - name: Build (Release, with_moq_draft18)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Run tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cd moq_ffi
-          cargo test --features with_moq_draft07
+          cargo test --locked --features with_moq_draft18
 
       - name: Package SDK (headers + libs + dll + pdb)
         shell: pwsh
@@ -114,15 +115,15 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Build (Release, with_moq_draft07)
+      - name: Build (Release, with_moq_draft18)
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Run tests
         run: |
           cd moq_ffi
-          cargo test --features with_moq_draft07
+          cargo test --locked --features with_moq_draft18
 
       - name: Package SDK (headers + libs)
         run: |
@@ -138,6 +139,53 @@ jobs:
           name: moq-ffi-sdk-linux-x64
           path: |
             artifacts/linux-x64/**
+
+  # Not released; built and tested so the older drafts keep compiling.
+  legacy-drafts:
+    name: Linux (GNU) ${{ matrix.feature }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [with_moq_draft07, with_moq]
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      - name: Install Rust 1.87.0
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: 1.87.0
+          profile: minimal
+          target: x86_64-unknown-linux-gnu
+          override: true
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            moq_ffi
+
+      - name: Build
+        run: |
+          cd moq_ffi
+          cargo build --release --locked --features ${{ matrix.feature }}
+
+      - name: Run tests
+        run: |
+          cd moq_ffi
+          cargo test --locked --features ${{ matrix.feature }}
 
   cloudflare-integration-tests:
     name: Cloudflare Integration Tests
@@ -212,7 +260,7 @@ jobs:
       - name: Build MoQ FFI library
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Build C/C++ tests
         run: |
@@ -268,7 +316,7 @@ jobs:
         shell: pwsh
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Build C/C++ tests
         shell: pwsh
@@ -323,7 +371,7 @@ jobs:
       - name: Build MoQ FFI library
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Build C/C++ tests
         run: |
@@ -431,15 +479,15 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Build x86_64 (Release, with_moq_draft07)
+      - name: Build x86_64 (Release, with_moq_draft18)
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07 --target x86_64-apple-darwin
+          cargo build --release --locked --features with_moq_draft18 --target x86_64-apple-darwin
 
-      - name: Build aarch64 (Release, with_moq_draft07)
+      - name: Build aarch64 (Release, with_moq_draft18)
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07 --target aarch64-apple-darwin
+          cargo build --release --locked --features with_moq_draft18 --target aarch64-apple-darwin
 
       - name: Create universal binary
         run: |
