@@ -308,8 +308,10 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  *       close code and reason the relay gave. A relay may accept the connection
  *       and then end the session because the token in the URL path is missing,
  *       wrong or expired: that arrives as CONNECTED followed by FAILED, and the
- *       reason is the only way to tell it from a network loss. The text never
- *       contains the URL path. moq_disconnect() reports
+ *       reason is the only way to tell it from a network loss. The text, like
+ *       the text of a failed connect, has the URL's path, each path segment,
+ *       query string and values and userinfo replaced by "<redacted>" (parts
+ *       shorter than 4 characters are left as they are). moq_disconnect() reports
  *       MOQ_STATE_DISCONNECTED once and suppresses any later session-end report.
  *       Callbacks run without internal locks held and may call into the library;
  *       moq_disconnect() and moq_client_destroy() called from another thread wait
@@ -725,7 +727,8 @@ MOQ_API const char* moq_version(void);
  *       session, immediately before the connection callback is invoked with
  *       MOQ_STATE_FAILED or MOQ_STATE_DISCONNECTED for a session that ended
  *       on its own: inside that callback it returns "Session ended: ...".
- * @note The text never contains the relay URL's path (Draft 18).
+ * @note Connect-failure and session-end texts never contain the relay URL's
+ *       path, query or userinfo (see moq_connect()).
  */
 MOQ_API const char* moq_last_error(void);
 

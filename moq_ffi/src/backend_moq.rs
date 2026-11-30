@@ -286,6 +286,7 @@ fn report_session_end(
     generation: u64,
     state: MoqConnectionState,
     reason: &str,
+    secrets: &UrlSecrets,
 ) {
     gate.run(|| {
         let (callback, user_data) = {
@@ -293,9 +294,8 @@ fn report_session_end(
             if inner.session_generation != generation || !inner.connected {
                 return;
             }
-            let url = inner.url.take();
             // The callback can read why the session ended with moq_last_error()
-            set_last_error(redact_url_path(reason, url.as_deref()));
+            set_last_error(secrets.redact(reason));
             clear_session(&mut inner);
             (inner.connection_callback, inner.connection_user_data)
         };
@@ -303,18 +303,49 @@ fn report_session_end(
     });
 }
 
-/// Removes the URL's path from text that came from the relay or the transport,
-/// in case it echoes the path (which may be a relay token).
-fn redact_url_path(text: &str, url: Option<&str>) -> String {
-    let path = url
-        .and_then(|u| url::Url::parse(u).ok())
-        .map(|u| u.path().to_string())
-        .unwrap_or_default();
-    let secret = path.trim_matches('/');
-    if secret.is_empty() {
-        return text.to_string();
+/// The parts of a session's URL that may be credentials: path, path segments,
+/// query string and values, userinfo. Captured when the session is opened, so
+/// that text about that session can be cleaned whatever the client holds later.
+#[derive(Clone, Default)]
+struct UrlSecrets(Vec<String>);
+
+impl UrlSecrets {
+    /// Shorter parts ("v1") are not credentials, and replacing them would
+    /// garble unrelated text.
+    const MIN_LEN: usize = 4;
+
+    fn from_url(url: &url::Url) -> Self {
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(url.path().trim_matches('/').to_string());
+        parts.extend(url.path().split('/').map(str::to_string));
+        if let Some(query) = url.query() {
+            parts.push(query.to_string());
+            for pair in query.split('&') {
+                parts.push(pair.to_string());
+                if let Some((key, value)) = pair.split_once('=') {
+                    parts.push(key.to_string());
+                    parts.push(value.to_string());
+                }
+            }
+        }
+        parts.push(url.username().to_string());
+        parts.extend(url.password().map(str::to_string));
+        parts.retain(|part| part.len() >= Self::MIN_LEN);
+        // Longest first, so a part is not left half-replaced by one it contains
+        parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+        parts.dedup();
+        UrlSecrets(parts)
     }
-    text.replace(path.as_str(), "<path>").replace(secret, "<path>")
+
+    /// Removes the secrets from text that came from the relay or the
+    /// transport, in case it echoes them.
+    fn redact(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        for part in &self.0 {
+            text = text.replace(part.as_str(), "<redacted>");
+        }
+        text
+    }
 }
 
 /// Reports a session's end from an async task. The callback runs on a
@@ -326,9 +357,10 @@ async fn report_session_end_from_task(
     generation: u64,
     state: MoqConnectionState,
     reason: String,
+    secrets: UrlSecrets,
 ) {
     let _ = tokio::task::spawn_blocking(move || {
-        report_session_end(&client, &gate, generation, state, &reason);
+        report_session_end(&client, &gate, generation, state, &reason, &secrets);
     })
     .await;
 }
@@ -355,6 +387,7 @@ async fn run_session(
     client: Arc<Mutex<ClientInner>>,
     gate: Arc<CallbackGate>,
     generation: u64,
+    secrets: UrlSecrets,
 ) {
     let result = session.run().await;
 
@@ -381,7 +414,7 @@ async fn run_session(
             )
         }
     };
-    report_session_end_from_task(client, gate, generation, state, reason).await;
+    report_session_end_from_task(client, gate, generation, state, reason, secrets).await;
 }
 
 enum PublisherMode {
@@ -960,6 +993,10 @@ unsafe fn moq_connect_impl(
         }));
     }
 
+    // What must never appear in text about this session
+    let url_secrets = UrlSecrets::from_url(&parsed_url);
+    let failure_secrets = url_secrets.clone();
+
     #[cfg(feature = "with_moq_draft18")]
     let url_for_log = url_for_log(&parsed_url);
     #[cfg(not(feature = "with_moq_draft18"))]
@@ -1160,6 +1197,7 @@ unsafe fn moq_connect_impl(
                 client_inner.clone(),
                 callback_gate.clone(),
                 inner.session_generation,
+                url_secrets.clone(),
             ));
             inner.session_task = Some(task);
 
@@ -1193,6 +1231,8 @@ unsafe fn moq_connect_impl(
             make_ok_result()
         }
         Err(e) => {
+            // The transport's or relay's text may echo parts of the URL
+            let e = failure_secrets.redact(&e);
             log::error!("Connection failed: {}", e);
             set_last_error(e.clone());
             
@@ -4723,7 +4763,7 @@ mod tests {
 
         fn end_session(client: *mut MoqClient, generation: u64, state: MoqConnectionState) {
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
-            report_session_end(&inner, &gate, generation, state, "Session ended: test");
+            report_session_end(&inner, &gate, generation, state, "Session ended: test", &UrlSecrets::default());
         }
 
         unsafe extern "C" fn record_last_error(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
@@ -4743,8 +4783,10 @@ mod tests {
                 let mut inner = unsafe { (*client).inner.lock().unwrap() };
                 inner.connection_callback = Some(record_last_error);
                 inner.connection_user_data = &seen as *const _ as usize;
-                inner.url = Some("https://relay.example.com/SECRET-TOKEN".to_string());
+                // The session's own secrets are used, not the URL stored now.
+                inner.url = None;
             }
+            let secrets = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/SECRET-TOKEN").unwrap());
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
             // Run on another thread: the reason must be set on the callback's thread.
             std::thread::spawn(move || {
@@ -4754,12 +4796,46 @@ mod tests {
                     generation,
                     MoqConnectionState::MoqStateFailed,
                     "Session ended: closed by peer: 3 (bad path /SECRET-TOKEN)",
+                    &secrets,
                 );
             })
             .join()
             .unwrap();
             let text = seen.lock().unwrap().clone().expect("FAILED callback did not run");
-            assert_eq!(text, "Session ended: closed by peer: 3 (bad path <path>)");
+            assert_eq!(text, "Session ended: closed by peer: 3 (bad path /<redacted>)");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_url_secrets_cover_every_path_segment_and_the_query() {
+            let url = url::Url::parse("https://user:PASSWORD1@relay.example.com/v1/TOKEN-abc123?key=QUERYSECRET&x=1").unwrap();
+            let secrets = UrlSecrets::from_url(&url);
+            // The text names only a segment, not the whole path.
+            assert_eq!(secrets.redact("unknown scope TOKEN-abc123"), "unknown scope <redacted>");
+            assert_eq!(secrets.redact("bad path /v1/TOKEN-abc123"), "bad path /<redacted>");
+            assert_eq!(secrets.redact("query key=QUERYSECRET&x=1 refused"), "query <redacted> refused");
+            assert_eq!(secrets.redact("value QUERYSECRET"), "value <redacted>");
+            assert_eq!(secrets.redact("login PASSWORD1"), "login <redacted>");
+            // Short parts ("v1", "x", "1") are left alone: redacting them would garble the text.
+            assert_eq!(secrets.redact("moqt v1 code=1 x"), "moqt v1 code=1 x");
+            // Nothing secret in the URL: text passes through.
+            let plain = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/").unwrap());
+            assert_eq!(plain.redact("closed: code=3"), "closed: code=3");
+        }
+
+        #[test]
+        fn test_connect_failure_text_is_redacted() {
+            // The host is the only part of the URL the failure names; make it the secret-bearing part's twin.
+            let client = moq_client_create();
+            let url = CString::new("https://tokenhost-secret.invalid:4443/tokenhost-secret?k=tokenhost-secret").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorConnectionFailed);
+            let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(result.message); }
+            assert!(!message.contains("tokenhost-secret"), "{}", message);
+            let ptr = moq_last_error();
+            let last = unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() };
+            assert!(!last.contains("tokenhost-secret"), "{}", last);
             unsafe { moq_client_destroy(client); }
         }
 
@@ -4862,6 +4938,7 @@ mod tests {
                 generation,
                 MoqConnectionState::MoqStateFailed,
                 "Session ended: test".to_string(),
+                UrlSecrets::default(),
             ));
             let _ = RUNTIME.block_on(task);
             assert_eq!(
@@ -4912,7 +4989,7 @@ mod tests {
             let (client, generation) = connected_client(&recorder);
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
             unsafe { moq_client_destroy(client); }
-            report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test");
+            report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default());
             assert!(recorder.states().is_empty());
         }
 
@@ -4946,7 +5023,7 @@ mod tests {
             unsafe { (*client).inner.lock().unwrap().connection_callback = Some(slow); }
             let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
             let ender = std::thread::spawn(move || {
-                report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test");
+                report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default());
             });
             while !ENTERED.load(std::sync::atomic::Ordering::SeqCst) && !ender.is_finished() {
                 std::thread::yield_now();
