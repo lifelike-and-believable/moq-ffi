@@ -170,6 +170,8 @@ struct SubscriberInner {
     namespace: TrackNamespace,
     track_name: String,
     data_callback: MoqDataCallback,
+    // Set only for catalog subscribers (moq_subscribe_catalog)
+    catalog_callback: MoqCatalogCallback,
     user_data: usize, // Store as usize for Send safety
     track: Option<serve::TrackReader>,
     // Handle to data reading task
@@ -1615,6 +1617,7 @@ unsafe fn moq_subscribe_impl(
         namespace: track_namespace.clone(),
         track_name: track_name_str.clone(),
         data_callback,
+        catalog_callback: None,
         user_data: user_data as usize,
         track: Some(track_reader.clone()),
         reader_task: None,
@@ -1668,21 +1671,7 @@ unsafe fn moq_subscribe_impl(
                                 }
                                 
                                 if !buf.is_empty() {
-                                    // Invoke callback with panic protection
-                                    let inner_result = inner_clone.lock();
-                                    let inner = match inner_result {
-                                        Ok(guard) => guard,
-                                        Err(poisoned) => {
-                                            log::warn!("Mutex poisoned in subscriber callback, recovering");
-                                            poisoned.into_inner()
-                                        }
-                                    };
-                                    if let Some(callback) = inner.data_callback {
-                                        log::debug!("Invoking callback with {} bytes", buf.len());
-                                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                            callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len());
-                                        }));
-                                    }
+                                    deliver_data(&inner_clone, &buf);
                                 }
                             }
                         }
@@ -1698,16 +1687,7 @@ unsafe fn moq_subscribe_impl(
                                 }
                                 
                                 if !buf.is_empty() {
-                                    let inner_result = inner_clone.lock();
-                                    let inner = match inner_result {
-                                        Ok(guard) => guard,
-                                        Err(poisoned) => poisoned.into_inner()
-                                    };
-                                    if let Some(callback) = inner.data_callback {
-                                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                            callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len());
-                                        }));
-                                    }
+                                    deliver_data(&inner_clone, &buf);
                                 }
                             }
                         }
@@ -1718,16 +1698,7 @@ unsafe fn moq_subscribe_impl(
                         while let Ok(Some(datagram)) = datagrams.read().await {
                             let buf = datagram.payload.to_vec();
                             if !buf.is_empty() {
-                                let inner_result = inner_clone.lock();
-                                let inner = match inner_result {
-                                    Ok(guard) => guard,
-                                    Err(poisoned) => poisoned.into_inner()
-                                };
-                                if let Some(callback) = inner.data_callback {
-                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len());
-                                    }));
-                                }
+                                deliver_data(&inner_clone, &buf);
                             }
                         }
                         log::debug!("Track {:?}/{} datagrams ended", track_namespace_log, track_name_log);
@@ -1790,6 +1761,10 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
             if let Some(task) = inner.reader_task.take() {
                 task.abort();
             }
+            // A reader task already waiting on this lock must not call back
+            // into user_data once destroy has returned.
+            inner.data_callback = None;
+            inner.catalog_callback = None;
             
             log::debug!("Destroyed subscriber for {:?}/{}", inner.namespace, inner.track_name);
         }
@@ -1856,6 +1831,10 @@ pub unsafe extern "C" fn moq_unsubscribe(subscriber: *mut MoqSubscriber) -> MoqR
             task.abort();
             log::debug!("Aborted reader task for {:?}/{}", inner.namespace, inner.track_name);
         }
+
+        // A reader task already waiting on this lock must not deliver more data.
+        inner.data_callback = None;
+        inner.catalog_callback = None;
 
         // Drop the track reader to signal unsubscribe to the relay
         inner.track = None;
@@ -2241,6 +2220,7 @@ unsafe fn moq_subscribe_catalog_impl(
         namespace: track_namespace.clone(),
         track_name: track_name_str.clone(),
         data_callback: None, // We use catalog callback instead
+        catalog_callback: callback,
         user_data: user_data as usize,
         track: Some(track_reader.clone()),
         reader_task: None,
@@ -2250,7 +2230,6 @@ unsafe fn moq_subscribe_catalog_impl(
     // Clone values for the async task
     let track_namespace_log = track_namespace.clone();
     let track_name_log = track_name_str.clone();
-    let user_data_usize = user_data as usize;
     
     // Spawn task to read catalog data and parse it
     let inner_clone = subscriber_inner.clone();
@@ -2292,13 +2271,7 @@ unsafe fn moq_subscribe_catalog_impl(
                                 
                                 if !buf.is_empty() {
                                     // Parse catalog and invoke callback
-                                    parse_and_invoke_catalog_callback(
-                                        &buf,
-                                        callback,
-                                        user_data_usize,
-                                        &track_namespace_log,
-                                        &track_name_log,
-                                    );
+                                    deliver_catalog(&inner_clone, &buf, &track_namespace_log, &track_name_log);
                                 }
                             }
                         }
@@ -2314,13 +2287,7 @@ unsafe fn moq_subscribe_catalog_impl(
                                 }
                                 
                                 if !buf.is_empty() {
-                                    parse_and_invoke_catalog_callback(
-                                        &buf,
-                                        callback,
-                                        user_data_usize,
-                                        &track_namespace_log,
-                                        &track_name_log,
-                                    );
+                                    deliver_catalog(&inner_clone, &buf, &track_namespace_log, &track_name_log);
                                 }
                             }
                         }
@@ -2331,13 +2298,7 @@ unsafe fn moq_subscribe_catalog_impl(
                         while let Ok(Some(datagram)) = datagrams.read().await {
                             let buf = datagram.payload.to_vec();
                             if !buf.is_empty() {
-                                parse_and_invoke_catalog_callback(
-                                    &buf,
-                                    callback,
-                                    user_data_usize,
-                                    &track_namespace_log,
-                                    &track_name_log,
-                                );
+                                deliver_catalog(&inner_clone, &buf, &track_namespace_log, &track_name_log);
                             }
                         }
                         log::debug!("Catalog {:?}/{} datagrams ended", track_namespace_log, track_name_log);
@@ -2369,6 +2330,41 @@ unsafe fn moq_subscribe_catalog_impl(
 
     log::info!("Subscribed to catalog {}/{}", namespace_str, track_name_str);
     Box::into_raw(Box::new(subscriber))
+}
+
+/// Invokes the subscriber's data callback with `buf`.
+///
+/// The callback runs while the subscriber lock is held, and unsubscribe and
+/// destroy clear the callback under the same lock: once they return, no
+/// callback is running and none will start.
+fn deliver_data(subscriber: &Mutex<SubscriberInner>, buf: &[u8]) {
+    let inner = match subscriber.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("Mutex poisoned in subscriber callback, recovering");
+            poisoned.into_inner()
+        }
+    };
+    if let Some(callback) = inner.data_callback {
+        log::debug!("Invoking callback with {} bytes", buf.len());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unsafe { callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len()) };
+        }));
+    }
+}
+
+/// Catalog counterpart of [`deliver_data`], with the same locking guarantee.
+fn deliver_catalog(subscriber: &Mutex<SubscriberInner>, buf: &[u8], namespace: &TrackNamespace, track_name: &str) {
+    let inner = match subscriber.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("Mutex poisoned in catalog callback, recovering");
+            poisoned.into_inner()
+        }
+    };
+    if inner.catalog_callback.is_some() {
+        parse_and_invoke_catalog_callback(buf, inner.catalog_callback, inner.user_data, namespace, track_name);
+    }
 }
 
 /// Helper function to parse catalog JSON and invoke the callback.
@@ -3794,6 +3790,83 @@ mod tests {
                 "Should fail immediately when not connected, not wait for timeout");
             
             unsafe { moq_client_destroy(client); }
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Subscriber Callback Lifetime Tests
+     * ─────────────────────────────────────────────── */
+
+    mod subscriber_callbacks {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn count_data(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+            (*(user_data as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe extern "C" fn count_catalog(user_data: *mut std::ffi::c_void, _tracks: *const MoqTrackInfo, _count: usize) {
+            (*(user_data as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// A subscriber as moq_subscribe builds it, plus the Arc a reader task holds.
+        fn subscriber_with(counter: &AtomicUsize, catalog: bool) -> (*mut MoqSubscriber, Arc<Mutex<SubscriberInner>>) {
+            let inner = Arc::new(Mutex::new(SubscriberInner {
+                namespace: TrackNamespace::from_utf8_path("test/ns"),
+                track_name: "primary".to_string(),
+                data_callback: if catalog { None } else { Some(count_data) },
+                catalog_callback: if catalog { Some(count_catalog) } else { None },
+                user_data: counter as *const AtomicUsize as usize,
+                track: None,
+                reader_task: None,
+                subscribed: true,
+            }));
+            let subscriber = Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() }));
+            (subscriber, inner)
+        }
+
+        const CATALOG_JSON: &[u8] = br#"{"version":1,"streamingFormat":1,"streamingFormatVersion":"0.2","supportsDeltaUpdates":false,"commonTrackFields":{},"tracks":[]}"#;
+
+        #[test]
+        fn test_reader_delivers_while_subscribed() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            deliver_data(&reader_view, b"payload");
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_no_data_callback_after_destroy() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            unsafe { moq_subscriber_destroy(subscriber); }
+            // A reader task that was waiting on the lock delivers after destroy returned.
+            deliver_data(&reader_view, b"payload");
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "data callback ran after destroy");
+        }
+
+        #[test]
+        fn test_no_data_callback_after_unsubscribe() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            let result = unsafe { moq_unsubscribe(subscriber) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            deliver_data(&reader_view, b"payload");
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "data callback ran after unsubscribe");
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_no_catalog_callback_after_destroy() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, true);
+            let namespace = TrackNamespace::from_utf8_path("test/ns");
+            deliver_catalog(&reader_view, CATALOG_JSON, &namespace, "catalog");
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "catalog JSON should parse");
+            unsafe { moq_subscriber_destroy(subscriber); }
+            deliver_catalog(&reader_view, CATALOG_JSON, &namespace, "catalog");
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "catalog callback ran after destroy");
         }
     }
 
