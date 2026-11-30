@@ -470,6 +470,47 @@ fn live_unsubscribe_then_resubscribe() {
     });
 }
 
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_second_subscribe_to_a_track_is_refused() {
+    bounded("live_second_subscribe_to_a_track_is_refused", |relay| {
+        let namespace = unique_namespace();
+        let mode = MoqDeliveryMode::MoqDeliveryStream;
+        let pub_client = Client::connect(&relay, "pub");
+        let sub_client = Client::connect(&relay, "sub");
+        announce(&relay, &pub_client, &namespace);
+        let publisher = Publisher::new(&pub_client, &namespace, "primary", mode);
+        std::thread::sleep(SETTLE);
+
+        let first = Subscription::new(&sub_client, &namespace, "primary");
+        assert!(first.wait_active(RESUBSCRIBE), "first subscription was not accepted");
+
+        let ns = CString::new(namespace.as_str()).unwrap();
+        let track = CString::new("primary").unwrap();
+        let second = unsafe { moq_subscribe(sub_client.ptr, ns.as_ptr(), track.as_ptr(), None, std::ptr::null_mut()) };
+        let error = last_error(&relay);
+        if !second.is_null() {
+            unsafe { moq_subscriber_destroy(second) };
+            panic!("a second subscriber for the same track was created");
+        }
+        println!("second subscribe -> NULL: {}", error);
+        assert!(error.contains("Already subscribed"), "{}", error);
+        assert!(unsafe { moq_is_subscribed(first.ptr) }, "the refused subscribe disturbed the first");
+
+        // Destroying the first frees the track for a new subscriber at once.
+        drop(first);
+        let again = Subscription::new(&sub_client, &namespace, "primary");
+        assert!(again.wait_active(RESUBSCRIBE), "resubscribe after destroy was not accepted");
+        let sent: Vec<Vec<u8>> = (1..=3u8).map(|k| payload(8, k, 64)).collect();
+        for p in &sent {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        again.wait_for(3, DELIVERY);
+        assert!(again.sink.take() == sent, "resubscribed handle did not receive the payloads");
+    });
+}
+
 /// The longest the library waits between subscribe attempts, with margin.
 const RESUBSCRIBE: Duration = Duration::from_secs(8);
 

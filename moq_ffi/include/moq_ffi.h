@@ -498,6 +498,11 @@ MOQ_API MoqResult moq_publish_data(
  *       The subscriber does not outlive its session: after the connection
  *       callback reported FAILED or DISCONNECTED, destroy it, and subscribe
  *       again after moq_connect().
+ *       A client can have one subscriber per namespace and track: a second
+ *       moq_subscribe() or moq_subscribe_catalog() for the same track
+ *       returns NULL (moq_last_error(): "Already subscribed to ..."). After
+ *       moq_unsubscribe() or moq_subscriber_destroy() of the first has
+ *       returned, the track can be subscribed to again at once.
  * @note Draft 07 and Draft 14: one attempt only. If the relay refuses it,
  *       no data arrives and nothing reports it.
  */

@@ -164,12 +164,44 @@ struct ClientInner {
 #[cfg(feature = "with_moq_draft18")]
 struct SessionShared {
     ended: tokio::sync::watch::Sender<bool>,
+    // Tracks this session has a subscriber handle for. moq-transport allows
+    // one subscription per track and session.
+    subscribed_tracks: Mutex<std::collections::HashSet<(TrackNamespace, String)>>,
+}
+
+/// A subscriber handle's claim on its track; released when dropped.
+#[cfg(feature = "with_moq_draft18")]
+struct TrackRegistration {
+    session: Arc<SessionShared>,
+    track: (TrackNamespace, String),
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl Drop for TrackRegistration {
+    fn drop(&mut self) {
+        let mut tracks = self.session.subscribed_tracks.lock().unwrap_or_else(|p| p.into_inner());
+        tracks.remove(&self.track);
+    }
 }
 
 #[cfg(feature = "with_moq_draft18")]
 impl SessionShared {
     fn new() -> Arc<Self> {
-        Arc::new(SessionShared { ended: tokio::sync::watch::Sender::new(false) })
+        Arc::new(SessionShared {
+            ended: tokio::sync::watch::Sender::new(false),
+            subscribed_tracks: Mutex::new(std::collections::HashSet::new()),
+        })
+    }
+
+    /// Claims a track for a new subscriber handle; None if this session
+    /// already has a subscriber for it.
+    fn register_track(self: &Arc<Self>, namespace: &TrackNamespace, track_name: &str) -> Option<TrackRegistration> {
+        let track = (namespace.clone(), track_name.to_string());
+        let mut tracks = self.subscribed_tracks.lock().unwrap_or_else(|p| p.into_inner());
+        if !tracks.insert(track.clone()) {
+            return None;
+        }
+        Some(TrackRegistration { session: self.clone(), track })
     }
 
     /// Tells the session's tasks to stop.
@@ -462,6 +494,9 @@ struct SubscriberInner {
     // Why the subscription is not active: the latest refusal or end
     #[cfg(feature = "with_moq_draft18")]
     inactive_reason: Option<String>,
+    // The handle's claim on its track, until unsubscribe or destroy
+    #[cfg(feature = "with_moq_draft18")]
+    registration: Option<TrackRegistration>,
 }
 
 #[repr(C)]
@@ -2124,6 +2159,8 @@ unsafe fn moq_subscribe_impl(
         active: false,
         #[cfg(feature = "with_moq_draft18")]
         inactive_reason: None,
+        #[cfg(feature = "with_moq_draft18")]
+        registration: None,
     }));
 
     // Clone values for the async task
@@ -2211,6 +2248,10 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
             // into user_data once destroy has returned.
             inner.data_callback = None;
             inner.catalog_callback = None;
+            #[cfg(feature = "with_moq_draft18")]
+            {
+                inner.registration = None;
+            }
             
             log::debug!("Destroyed subscriber for {:?}/{}", inner.namespace, inner.track_name);
         }
@@ -2285,6 +2326,8 @@ pub unsafe extern "C" fn moq_unsubscribe(subscriber: *mut MoqSubscriber) -> MoqR
         #[cfg(feature = "with_moq_draft18")]
         {
             inner.active = false;
+            // The track may be subscribed to again from now on
+            inner.registration = None;
         }
 
         // A reader task already waiting on this lock must not deliver more data.
@@ -2724,6 +2767,8 @@ unsafe fn moq_subscribe_catalog_impl(
         active: false,
         #[cfg(feature = "with_moq_draft18")]
         inactive_reason: None,
+        #[cfg(feature = "with_moq_draft18")]
+        registration: None,
     }));
 
     // Clone values for the async task
@@ -3045,6 +3090,11 @@ async fn subscribe_once(
     let (writer, reader) = serve::Track::new(namespace.clone(), track_name).produce();
     let subscription = match subscriber.subscribe_open(writer).await {
         Ok(subscription) => subscription,
+        // Local refusal: the subscription this handle's track had before
+        // (unsubscribed or destroyed a moment ago) is still being torn down.
+        Err(serve::ServeError::Duplicate) => {
+            return AttemptEnd::Refused("the previous subscription to this track is still closing".to_string())
+        }
         Err(e) => return AttemptEnd::Refused(format!("relay refused the subscription: {}", e)),
     };
     log::info!("Subscription to {:?}/{} accepted", namespace, track_name);
@@ -3119,6 +3169,17 @@ fn start_subscription(
     catalog_callback: MoqCatalogCallback,
     user_data: usize,
 ) -> *mut MoqSubscriber {
+    // moq-transport refuses a second subscription to a track locally, before
+    // anything is sent; retrying that would never succeed.
+    let Some(registration) = session.register_track(&namespace, &track_name) else {
+        set_last_error(format!(
+            "Already subscribed to {}/{} on this client; unsubscribe or destroy the other subscriber first",
+            namespace.to_utf8_path().trim_start_matches('/'),
+            track_name
+        ));
+        return std::ptr::null_mut();
+    };
+
     let inner = Arc::new(Mutex::new(SubscriberInner {
         namespace: namespace.clone(),
         track_name: track_name.clone(),
@@ -3131,6 +3192,7 @@ fn start_subscription(
         subscribed: true,
         active: false,
         inactive_reason: None,
+        registration: Some(registration),
     }));
 
     let task_inner = inner.clone();
@@ -5081,6 +5143,8 @@ mod tests {
                 active: false,
                 #[cfg(feature = "with_moq_draft18")]
                 inactive_reason: Some("relay refused the subscription: not found".to_string()),
+                #[cfg(feature = "with_moq_draft18")]
+                registration: None,
             }));
             let subscriber = Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() }));
             (subscriber, inner)
@@ -5239,6 +5303,8 @@ mod tests {
                 subscribed: true,
                 active: false,
                 inactive_reason: None,
+                #[cfg(feature = "with_moq_draft18")]
+                registration: None,
             }));
             (Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() })), inner)
         }
@@ -5423,6 +5489,31 @@ mod tests {
                 assert!(!inner.namespace_status.contains_key(&ns));
             }
             unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_second_subscriber_for_a_track_is_refused_until_the_first_lets_go() {
+            let session = SessionShared::new();
+            let ns = TrackNamespace::from_utf8_path("test/ns");
+
+            let (first, first_inner) = idle_subscriber();
+            first_inner.lock().unwrap().registration = session.register_track(&ns, "primary");
+            assert!(first_inner.lock().unwrap().registration.is_some());
+            assert!(session.register_track(&ns, "primary").is_none(), "second subscriber for the same track");
+            assert!(session.register_track(&ns, "other").is_some(), "another track is independent");
+
+            // Unsubscribing the first frees the track at once.
+            let result = unsafe { moq_unsubscribe(first) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            let again = session.register_track(&ns, "primary");
+            assert!(again.is_some(), "track still claimed after moq_unsubscribe");
+
+            // So does destroying a subscriber.
+            let (second, second_inner) = idle_subscriber();
+            second_inner.lock().unwrap().registration = again;
+            unsafe { moq_subscriber_destroy(second); }
+            assert!(session.register_track(&ns, "primary").is_some(), "track still claimed after moq_subscriber_destroy");
+            unsafe { moq_subscriber_destroy(first); }
         }
 
         #[test]
