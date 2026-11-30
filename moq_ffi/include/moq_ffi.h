@@ -203,9 +203,9 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  * Connect to a MoQ relay server
  * 
  * Supported URL schemes:
- * - https:// - WebTransport over QUIC (Draft 07 and Draft 14)
+ * - https:// - WebTransport over QUIC (Draft 07, Draft 14 and Draft 18)
  * 
- * Future enhancements (Draft 14):
+ * Future enhancements:
  * - quic:// - Raw QUIC connection (planned)
  * 
  * @param client Client handle
@@ -214,8 +214,15 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  * @param user_data User context pointer passed to callbacks
  * @return Result of the connection attempt
  * 
- * @note Draft 07 (CloudFlare): WebTransport only
- * @note Draft 14 (Latest): WebTransport (raw QUIC planned for future release)
+ * @note The build's draft must match the relay's; moq_version() names it.
+ * @note Draft 07 (with_moq_draft07): WebTransport only
+ * @note Draft 14 (with_moq): WebTransport (raw QUIC planned for future release)
+ * @note Draft 18 (with_moq_draft18, Cloudflare's hosted relay): WebTransport only.
+ *       The URL path is sent unchanged in the WebTransport CONNECT request, so a
+ *       relay connection token may be carried there
+ *       (e.g. "https://relay.example.com/<TOKEN>"). Logs and error messages name
+ *       only scheme, host and port. A path with empty segments or
+ *       percent-encoded characters is rejected with MOQ_ERROR_INVALID_ARGUMENT.
  */
 MOQ_API MoqResult moq_connect(
     MoqClient* client,
@@ -247,6 +254,13 @@ MOQ_API bool moq_is_connected(const MoqClient* client);
  * @param client Client handle
  * @param namespace_str Namespace to announce
  * @return Result of the announcement
+ *
+ * @note Draft 18: the announcement is sent as PUBLISH_NAMESPACE. Namespaces
+ *       with an empty field (e.g. "", "a//b", "/a", "a/") are rejected with
+ *       MOQ_ERROR_INVALID_ARGUMENT; at most 32 fields. The same rules apply
+ *       to the namespace of moq_create_publisher_ex() and moq_subscribe(),
+ *       which also reject a namespace plus track name longer than 4096 bytes
+ *       (they return NULL; see moq_last_error()).
  */
 MOQ_API MoqResult moq_announce_namespace(MoqClient* client, const char* namespace_str);
 
@@ -292,6 +306,11 @@ MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
  * @param data_len Length of data
  * @param delivery_mode Delivery mode (datagram or stream)
  * @return Result of the publish operation
+ *
+ * @note Datagram mode: each payload must fit in one QUIC datagram. The limit
+ *       depends on the path MTU (1150 bytes fitted and 1200 did not on a local
+ *       Draft 18 relay). A larger payload still returns MOQ_OK but ends delivery
+ *       of the track to its subscribers.
  */
 MOQ_API MoqResult moq_publish_data(
     MoqPublisher* publisher,

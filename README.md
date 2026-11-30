@@ -34,19 +34,25 @@ This repository provides:
 
 The library supports multiple build modes:
 
-**1. Full Build with IETF Draft 14 (Latest - Recommended)**
+**1. Full Build with IETF Draft 18 (Cloudflare hosted relay - released build)**
+```bash
+cd moq_ffi
+cargo build --release --locked --features with_moq_draft18
+```
+
+**2. Full Build with IETF Draft 14**
 ```bash
 cd moq_ffi
 cargo build --release --features with_moq
 ```
 
-**2. Full Build with IETF Draft 07 (CloudFlare Production Relay)**
+**3. Full Build with IETF Draft 07 (self-hosted draft-07 relays)**
 ```bash
 cd moq_ffi
 cargo build --release --features with_moq_draft07
 ```
 
-**3. Stub Build (for testing build toolchain)**
+**4. Stub Build (for testing build toolchain)**
 ```bash
 cd moq_ffi
 cargo build --release
@@ -54,18 +60,19 @@ cargo build --release
 
 ### MoQ Protocol Version Compatibility
 
-This library supports two versions of the MoQ Transport protocol:
+This library supports three versions of the MoQ Transport protocol:
 
-- **IETF Draft 07** (`with_moq_draft07` feature): **PRIMARY** - CloudFlare's production relay version
-- **IETF Draft 14** (`with_moq` feature): Latest specification, compatible with moq-transport 0.11 from crates.io
+- **IETF Draft 18** (`with_moq_draft18` feature): **PRIMARY** - Cloudflare's hosted relay (`https://draft-18.cloudflare.mediaoverquic.com`), moq-transport 0.17.1 from crates.io. Release artifacts are built with this feature; `moq_version()` returns `moq_ffi 0.1.0 (IETF Draft 18)`.
+- **IETF Draft 14** (`with_moq` feature): moq-transport 0.11 from crates.io
+- **IETF Draft 07** (`with_moq_draft07` feature): legacy, for self-hosted draft-07 relays
 
-**Important**: The two draft versions are **mutually exclusive** - choose one based on your relay server:
-- Use **Draft 07** for production deployment with CloudFlare's MoQ relay (recommended)
-- Use Draft 14 for testing with the latest moq-rs implementation
+**Important**: The draft versions are **mutually exclusive** - the build's draft must match the relay's. A Draft 07 build connecting to a Draft 18 relay fails at the WebTransport handshake (HTTP 406).
+
+With Draft 18, the URL path is sent unchanged in the WebTransport CONNECT request, so a relay connection token can be given as `https://<relay-host>/<TOKEN>`. The library logs only the URL's scheme, host and port. To trust a test CA (for example for a local relay), set `SSL_CERT_FILE` to a PEM file of trusted roots.
 
 #### Transport Protocol Support
 
-Current implementation (both drafts):
+Current implementation (all drafts):
 - ✅ WebTransport over QUIC (https:// URLs)
 - ✅ QUIC datagrams enabled for low-latency delivery
 - ✅ Stream and datagram delivery modes
@@ -234,7 +241,7 @@ moq-ffi/
 **Windows (PowerShell):**
 ```powershell
 cd moq_ffi
-cargo build --release --features with_moq
+cargo build --release --locked --features with_moq_draft18
 
 # Package SDK
 pwsh ../tools/package.ps1 -CrateDir "." -OutDir "../artifacts/windows-x64"
@@ -246,7 +253,7 @@ pwsh ../tools/package-plugin.ps1 -CrateDir "." -OutDir "../artifacts/plugin-wind
 **Linux/macOS:**
 ```bash
 cd moq_ffi
-cargo build --release --features with_moq
+cargo build --release --locked --features with_moq_draft18
 
 # Manual packaging
 mkdir -p ../artifacts/lib ../artifacts/include
@@ -264,7 +271,10 @@ cd moq_ffi
 # Test stub build (no dependencies)
 cargo test
 
-# Test full build with Draft 07 (CloudFlare production relay)
+# Test full build with Draft 18 (Cloudflare hosted relay)
+cargo test --features with_moq_draft18
+
+# Test full build with Draft 07
 cargo test --features with_moq_draft07
 
 # Test full build with Draft 14 (Latest specification)
@@ -275,7 +285,7 @@ cargo test --features with_moq
 
 #### Integration Tests
 
-Integration tests validate end-to-end functionality against the Cloudflare production relay:
+These Rust integration tests are written for the Draft 07 build and the Cloudflare draft-07 relay at `relay.cloudflare.mediaoverquic.com`; there are none yet for Draft 18:
 
 ```bash
 cd moq_ffi
