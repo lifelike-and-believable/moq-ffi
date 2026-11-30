@@ -3043,10 +3043,16 @@ async fn follow_announce(
     announce: impl std::future::Future<Output = String>,
 ) {
     let reason = tokio::select! {
-        reason = announce => reason,
-        _ = session.wait_ended() => "The session ended".to_string(),
+        reason = announce => {
+            // A refusal or a failure; the session's end below is routine.
+            log::warn!("Namespace {}: {}", namespace, reason);
+            reason
+        }
+        _ = session.wait_ended() => {
+            log::debug!("Namespace {}: the session ended", namespace);
+            "The session ended".to_string()
+        }
     };
-    log::error!("Namespace {}: {}", namespace, reason);
     *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
 }
 
@@ -5915,11 +5921,18 @@ mod tests {
                 )
                 .await;
             });
-            std::thread::sleep(Duration::from_millis(400));
+            // Wait for a retry to happen, however slow the machine, then abort.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while attempts.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(attempts.load(Ordering::SeqCst) >= 2, "no retry happened");
             task.abort();
+            // Once the task has finished it cannot attempt again.
+            assert!(wait_finished(&task), "the retry loop did not stop when aborted");
             let at_abort = attempts.load(Ordering::SeqCst);
-            assert!(at_abort >= 2, "expected retries before the abort, saw {}", at_abort);
-            std::thread::sleep(Duration::from_millis(1200));
+            // Longer than the next delay (500 ms) would have been.
+            std::thread::sleep(Duration::from_millis(600));
             assert_eq!(attempts.load(Ordering::SeqCst), at_abort, "retried after abort");
         }
 
