@@ -213,7 +213,6 @@ jobs:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: ${{ matrix.rustflags }}
       MOQ_FFI_TEST_RELAY_URL: https://draft-18.cloudflare.mediaoverquic.com
-      MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -240,15 +239,27 @@ jobs:
           cd moq_ffi
           cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 --no-run
 
+      # The token is given only to the steps that need it, not to the
+      # third-party actions above.
+      - name: Check for the relay token
+        id: token
+        shell: bash
+        env:
+          MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
+        run: |
+          if [ -n "$MOQ_FFI_TEST_RELAY_TOKEN" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+
       - name: Report skipped live tests
-        if: env.MOQ_FFI_TEST_RELAY_TOKEN == ''
+        if: steps.token.outputs.present != 'true'
         shell: bash
         run: |
           echo "Live relay tests skipped: repository secret MOQ_FFI_TEST_RELAY_TOKEN is not set." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Run live relay tests
-        if: env.MOQ_FFI_TEST_RELAY_TOKEN != ''
+        if: steps.token.outputs.present == 'true'
         shell: bash
+        env:
+          MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
         run: |
           cd moq_ffi
           cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
