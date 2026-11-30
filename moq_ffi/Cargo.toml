@@ -33,13 +33,30 @@ with_moq = [
     "dep:serde_json"
 ]
 
-# Use IETF Draft 7 compatible version (Cloudflare production relay)
-# Note: Mutually exclusive with with_moq (which uses Draft 14)
+# Use IETF Draft 7 compatible version (legacy self-hosted draft-07 relays)
+# Note: Mutually exclusive with with_moq and with_moq_draft18
 with_moq_draft07 = [
     "dep:moq-transport-draft07",
     "dep:moq-catalog-draft07",
     "dep:web-transport",
     "dep:web-transport-quinn",
+    "dep:tokio",
+    "dep:anyhow",
+    "dep:once_cell",
+    "dep:futures",
+    "dep:url",
+    "dep:bytes",
+    "dep:quinn",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:serde_json"
+]
+
+# Use IETF Draft 18 (Cloudflare hosted relay, e.g. https://draft-18.cloudflare.mediaoverquic.com)
+# Note: Mutually exclusive with with_moq and with_moq_draft07
+with_moq_draft18 = [
+    "dep:moq-transport-draft18",
+    "dep:moq-catalog",
     "dep:tokio",
     "dep:anyhow",
     "dep:once_cell",
@@ -61,6 +78,13 @@ moq-transport = { version = "0.11", optional = true }
 
 # MoQ transport stack (IETF Draft 7 - Cloudflare production)
 moq-transport-draft07 = { package = "moq-transport", git = "https://github.com/cloudflare/moq-rs.git", branch = "draft-ietf-moq-transport-07", optional = true }
+
+# MoQ transport stack (IETF Draft 18). crates.io 0.17.1 is the same source as
+# cloudflare/moq-rs main at f9d1880 and speaks only draft-18 (ALPN/WT protocol
+# "moqt-18"). Pinned exactly: a later 0.17.x may change the draft it speaks.
+# WebTransport comes from its re-export (moq_transport::session::transport::quinn,
+# web-transport-quinn 0.11) so the two can never disagree on version.
+moq-transport-draft18 = { package = "moq-transport", version = "=0.17.1", optional = true }
 
 # MoQ catalog parsing (for track discovery)
 moq-catalog = { version = "0.2", optional = true }

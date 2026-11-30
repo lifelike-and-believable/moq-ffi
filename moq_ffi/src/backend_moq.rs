@@ -4,8 +4,9 @@
 // The implementation uses moq-transport types and follows MoQ protocol patterns.
 //
 // Features:
-// - Support for both IETF Draft 7 (CloudFlare production - PRIORITY) and Draft 14 (latest)
-// - WebTransport over QUIC connection support (both drafts)
+// - Support for IETF Draft 7 (with_moq_draft07), Draft 14 (with_moq) and Draft 18
+//   (with_moq_draft18, Cloudflare's hosted relay)
+// - WebTransport over QUIC connection support (all drafts)
 // - Stream and Datagram delivery modes
 // - Full async runtime integration with proper FFI safety
 //
@@ -29,6 +30,9 @@ use once_cell::sync::Lazy;
 #[cfg(all(feature = "with_moq", feature = "with_moq_draft07"))]
 compile_error!("Cannot enable both 'with_moq' and 'with_moq_draft07' features simultaneously. Choose one based on your relay server.");
 
+#[cfg(all(feature = "with_moq_draft18", any(feature = "with_moq", feature = "with_moq_draft07")))]
+compile_error!("Cannot enable 'with_moq_draft18' together with 'with_moq' or 'with_moq_draft07'. Choose one based on your relay server.");
+
 // Import the appropriate moq-transport version based on feature flags
 #[cfg(feature = "with_moq")]
 use moq_transport as moq;
@@ -36,15 +40,24 @@ use moq_transport as moq;
 #[cfg(feature = "with_moq_draft07")]
 use moq_transport_draft07 as moq;
 
+#[cfg(feature = "with_moq_draft18")]
+use moq_transport_draft18 as moq;
+
 // MoQ transport types - handle API differences between drafts
-#[cfg(feature = "with_moq")]
+#[cfg(any(feature = "with_moq", feature = "with_moq_draft18"))]
 use moq::coding::TrackNamespace;
 
 #[cfg(feature = "with_moq_draft07")]
 use moq::coding::Tuple as TrackNamespace;
 
-// Import the appropriate moq-catalog version based on feature flags
-#[cfg(feature = "with_moq")]
+// Draft 18 brings web-transport-quinn 0.11 through moq-transport's re-export.
+#[cfg(feature = "with_moq_draft18")]
+use moq::session::transport::quinn as web_transport_quinn;
+
+// Import the appropriate moq-catalog version based on feature flags.
+// Draft 18 uses the crates.io catalog crate: the catalog is JSON carried in
+// objects, independent of the transport draft.
+#[cfg(any(feature = "with_moq", feature = "with_moq_draft18"))]
 use moq_catalog;
 
 #[cfg(feature = "with_moq_draft07")]
@@ -303,6 +316,51 @@ fn ensure_crypto_init() {
     let _ = *CRYPTO_INIT;
 }
 
+/// Relay URL as it may appear in logs: scheme, host and port only.
+/// Draft 18 relays (e.g. Cloudflare) may carry a connection token in the path.
+#[cfg(feature = "with_moq_draft18")]
+fn url_for_log(url: &url::Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// Parses a slash-separated namespace string.
+///
+/// Draft 18 forbids empty namespace fields and limits their number and size;
+/// the relay would otherwise reject the request after this call returned.
+#[cfg(feature = "with_moq_draft18")]
+fn parse_track_namespace(namespace: &str) -> Result<TrackNamespace, String> {
+    TrackNamespace::try_from(TrackNamespace::from_utf8_path(namespace).fields)
+        .map_err(|e| format!("Invalid namespace '{}': {}", namespace, e))
+}
+
+#[cfg(not(feature = "with_moq_draft18"))]
+fn parse_track_namespace(namespace: &str) -> Result<TrackNamespace, String> {
+    Ok(TrackNamespace::from_utf8_path(namespace))
+}
+
+/// Parses a namespace and checks the Full Track Name it forms with `track_name`.
+#[cfg(feature = "with_moq_draft18")]
+fn parse_full_track_name(namespace: &str, track_name: &str) -> Result<TrackNamespace, String> {
+    let track_namespace = parse_track_namespace(namespace)?;
+    moq::coding::validate_full_track_name(&track_namespace, track_name.as_bytes()).map_err(|_| {
+        format!(
+            "Full track name too long: namespace and track name exceed {} bytes",
+            moq::coding::MAX_FULL_TRACK_NAME_LEN
+        )
+    })?;
+    Ok(track_namespace)
+}
+
+#[cfg(not(feature = "with_moq_draft18"))]
+fn parse_full_track_name(namespace: &str, _track_name: &str) -> Result<TrackNamespace, String> {
+    parse_track_namespace(namespace)
+}
+
 /* ───────────────────────────────────────────────
  * Initialization
  * ─────────────────────────────────────────────── */
@@ -502,7 +560,11 @@ unsafe fn moq_connect_impl(
     // - Add ALPN negotiation for MoQ protocol identification
     // - Reference: https://github.com/moq-wg/moq-transport
     if !url_str.starts_with("https://") {
+        #[cfg(not(feature = "with_moq_draft18"))]
         set_last_error(format!("Invalid URL scheme: {}", url_str));
+        // The URL may carry a relay token; keep it out of the error text.
+        #[cfg(feature = "with_moq_draft18")]
+        set_last_error("Invalid URL scheme: URL must start with https://".to_string());
         return make_error_result(
             MoqResultCode::MoqErrorInvalidArgument,
             "URL must start with https:// (WebTransport over QUIC)",
@@ -538,6 +600,25 @@ unsafe fn moq_connect_impl(
         }
     };
 
+    // A draft 18 session refuses a connection path it cannot normalize, but
+    // only after the WebTransport handshake; reject it before dialing.
+    #[cfg(feature = "with_moq_draft18")]
+    if let Err(e) = Session::normalize_connection_path(parsed_url.path()) {
+        let message = format!("Invalid URL path: {}", e);
+        set_last_error(message.clone());
+        if let Some(callback) = connection_callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback(user_data, MoqConnectionState::MoqStateFailed);
+            }));
+        }
+        return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &message);
+    }
+
+    #[cfg(feature = "with_moq_draft18")]
+    let url_for_log = url_for_log(&parsed_url);
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let url_for_log = url_str.clone();
+
     // CRITICAL: Drop the mutex guard before async operations to prevent deadlock
     // The async block needs to be able to lock the mutex to update state
     let client_inner = client_ref.inner.clone();
@@ -554,7 +635,7 @@ unsafe fn moq_connect_impl(
     //    - https:// -> WebTransport (current implementation)
     //    - quic:// -> Raw QUIC (to be implemented)
     // 3. Both should result in a compatible session for moq-transport
-    let url_str_clone = url_str.clone();
+    let url_str_clone = url_for_log.clone();
     
     log::debug!("🔍 [CONNECT] Starting connection to {}", url_str_clone);
     
@@ -616,7 +697,14 @@ unsafe fn moq_connect_impl(
         
         // Set ALPN protocols for WebTransport over HTTP/3
         // This is CRITICAL for protocol negotiation
-        client_crypto.alpn_protocols = vec![web_transport_quinn::ALPN.to_vec()];
+        #[cfg(not(feature = "with_moq_draft18"))]
+        {
+            client_crypto.alpn_protocols = vec![web_transport_quinn::ALPN.to_vec()];
+        }
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            client_crypto.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
+        }
 
         let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
@@ -631,7 +719,7 @@ unsafe fn moq_connect_impl(
         transport_config.datagram_send_buffer_size(1024 * 1024); // 1MB send buffer
         client_config.transport_config(std::sync::Arc::new(transport_config));
         
-        endpoint.set_default_client_config(client_config);
+        endpoint.set_default_client_config(client_config.clone());
 
         log::debug!("🔍 [CONNECT] Endpoint configured, starting WebTransport connection");
         
@@ -641,26 +729,56 @@ unsafe fn moq_connect_impl(
         
         #[cfg(feature = "with_moq")]
         log::info!("Connecting via WebTransport over QUIC to {} (Draft 14 - Latest)", url_str_clone);
+
+        #[cfg(feature = "with_moq_draft18")]
+        log::info!("Connecting via WebTransport over QUIC to {} (Draft 18)", url_str_clone);
         
-        use web_transport_quinn::connect as wt_connect;
-        log::debug!("🔍 [CONNECT] Calling wt_connect...");
-        let wt_session_quinn = wt_connect(&endpoint, &parsed_url)
-            .await
-            .map_err(|e| {
-                log::debug!("🔍 [CONNECT] WebTransport connection failed: {}", e);
-                format!("Failed to connect via WebTransport: {}", e)
-            })?;
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let wt_session_quinn = {
+            use web_transport_quinn::connect as wt_connect;
+            log::debug!("🔍 [CONNECT] Calling wt_connect...");
+            wt_connect(&endpoint, &parsed_url)
+                .await
+                .map_err(|e| {
+                    log::debug!("🔍 [CONNECT] WebTransport connection failed: {}", e);
+                    format!("Failed to connect via WebTransport: {}", e)
+                })?
+        };
+
+        // Draft 18 negotiates the MoQT version in the CONNECT request's
+        // WT-Available-Protocols; the URL path (and any relay token in it) is
+        // sent as the :path of that request.
+        #[cfg(feature = "with_moq_draft18")]
+        let wt_session_quinn = {
+            let request = web_transport_quinn::proto::ConnectRequest::new(parsed_url.clone())
+                .with_protocols(moq::setup::SUPPORTED_ALPNS.iter().map(|p| p.to_string()));
+            log::debug!("🔍 [CONNECT] Sending WebTransport CONNECT...");
+            web_transport_quinn::Client::new(endpoint.clone(), client_config)
+                .connect(request)
+                .await
+                .map_err(|e| {
+                    log::debug!("🔍 [CONNECT] WebTransport connection failed: {}", e);
+                    format!("Failed to connect via WebTransport: {}", e)
+                })?
+        };
         
         log::debug!("🔍 [CONNECT] wt_connect succeeded, converting to generic session");
         // Convert to generic web_transport::Session
+        #[cfg(not(feature = "with_moq_draft18"))]
         let wt_session = web_transport::Session::from(wt_session_quinn);
+        #[cfg(feature = "with_moq_draft18")]
+        let wt_session = moq::session::transport::Session::from(wt_session_quinn);
 
         log::info!("WebTransport session established to {}", url_str_clone);
         log::debug!("🔍 [CONNECT] Starting MoQ session handshake");
 
         // Establish MoQ session over the transport
-        let (moq_session, publisher, subscriber) = Session::connect(wt_session)
-            .await
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let connect_result = Session::connect(wt_session).await;
+        #[cfg(feature = "with_moq_draft18")]
+        let connect_result =
+            Session::connect(wt_session, None, moq::session::Transport::WebTransport).await;
+        let (moq_session, publisher, subscriber) = connect_result
             .map_err(|e| {
                 log::debug!("🔍 [CONNECT] MoQ session establishment failed: {}", e);
                 format!("Failed to establish MoQ session: {}", e)
@@ -708,7 +826,7 @@ unsafe fn moq_connect_impl(
 
     match result {
         Ok(()) => {
-            log::info!("Connected to {} successfully", url_str);
+            log::info!("Connected to {} successfully", url_for_log);
             make_ok_result()
         }
         Err(e) => {
@@ -899,6 +1017,15 @@ unsafe fn moq_announce_namespace_impl(
         }
     };
 
+    // Parse namespace from string (using slash-separated path)
+    let track_namespace = match parse_track_namespace(&namespace_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e.clone());
+            return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &e);
+        }
+    };
+
     let client_ref = &*client;
     let inner_result = client_ref.inner.lock();
     let inner = match inner_result {
@@ -928,9 +1055,6 @@ unsafe fn moq_announce_namespace_impl(
         }
     };
 
-    // Parse namespace from string (using slash-separated path)
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
-
     if inner.announced_namespaces.contains_key(&track_namespace) {
         set_last_error(format!("Namespace already announced: {}", namespace_str));
         return make_error_result(
@@ -958,7 +1082,13 @@ unsafe fn moq_announce_namespace_impl(
     let track_namespace_clone = track_namespace.clone();
     let client_inner = client_ref.inner.clone();
     RUNTIME.spawn(async move {
-        if let Err(e) = publisher.announce(tracks_reader).await {
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let announce_result = publisher.announce(tracks_reader).await;
+        // Draft 18: PUBLISH_NAMESPACE (renamed from ANNOUNCE); serves SUBSCRIBEs
+        // for the namespace until the session ends.
+        #[cfg(feature = "with_moq_draft18")]
+        let announce_result = publisher.publish_namespace(tracks_reader).await;
+        if let Err(e) = announce_result {
             log::error!("Failed to announce namespace: {}", e);
             // Remove from announced namespaces on failure
             if let Ok(mut inner) = client_inner.lock() {
@@ -1068,6 +1198,15 @@ unsafe fn moq_create_publisher_ex_impl(
         }
     };
 
+    // Parse namespace
+    let track_namespace = match parse_full_track_name(&namespace_str, &track_name_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+
     let client_ref = &*client;
     let mut inner = match client_ref.inner.lock() {
         Ok(inner) => inner,
@@ -1081,9 +1220,6 @@ unsafe fn moq_create_publisher_ex_impl(
         set_last_error("Not connected to MoQ server".to_string());
         return std::ptr::null_mut();
     }
-
-    // Parse namespace
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
 
     // Get the tracks writer for this namespace
     let tracks_writer = match inner.announced_namespaces.get_mut(&track_namespace) {
@@ -1117,7 +1253,12 @@ unsafe fn moq_create_publisher_ex_impl(
         }
         MoqDeliveryMode::MoqDeliveryStream => {
             // Use groups() like moq-pub does, not stream()
-            match track.groups() {
+            #[cfg(not(feature = "with_moq_draft18"))]
+            let subgroups_result = track.groups();
+            // Draft 18 crate renamed groups() to subgroups()
+            #[cfg(feature = "with_moq_draft18")]
+            let subgroups_result = track.subgroups();
+            match subgroups_result {
                 Ok(s) => PublisherMode::Subgroups(s),
                 Err(e) => {
                     set_last_error(format!("Failed to create subgroups writer: {}", e));
@@ -1271,6 +1412,17 @@ unsafe fn moq_publish_data_impl(
                 status: moq::data::ObjectStatus::Object,
                 payload: data_bytes,
             };
+
+            #[cfg(feature = "with_moq_draft18")]
+            let datagram = serve::Datagram {
+                group_id: 0,
+                object_id: counter_val,
+                priority: 0,
+                status: moq::data::ObjectStatus::NormalObject,
+                end_of_group: false,
+                payload: data_bytes,
+                extension_headers: Default::default(),
+            };
             
             datagrams.write(datagram)
                 .map_err(|e| format!("Failed to write datagram: {}", e))
@@ -1381,6 +1533,15 @@ unsafe fn moq_subscribe_impl(
         }
     };
 
+    // Parse namespace
+    let track_namespace = match parse_full_track_name(&namespace_str, &track_name_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+
     let client_ref = &*client;
     let inner_result = client_ref.inner.lock();
     let inner = match inner_result {
@@ -1395,9 +1556,6 @@ unsafe fn moq_subscribe_impl(
         set_last_error("Not connected to MoQ server".to_string());
         return std::ptr::null_mut();
     }
-
-    // Parse namespace
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
 
     // Get subscriber (we need to clone it to use in async context)
     let subscriber_impl = match inner.subscriber.as_ref() {
@@ -1442,7 +1600,11 @@ unsafe fn moq_subscribe_impl(
     });
 
     // Get the track reader from TracksReader - this will block until the track is available
-    let track_reader = match tracks_reader.subscribe(&track_name_str) {
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let track_reader = tracks_reader.subscribe(&track_name_str);
+    #[cfg(feature = "with_moq_draft18")]
+    let track_reader = tracks_reader.subscribe(track_namespace.clone(), &track_name_str);
+    let track_reader = match track_reader {
         Some(tr) => tr,
         None => {
             set_last_error("Failed to get track reader (no track available)".to_string());
@@ -1869,8 +2031,17 @@ unsafe fn moq_subscribe_announces_impl(
         // Listen for announced namespaces
         // Note: Most relays don't forward announces to subscribers yet,
         // so this loop may never receive any announcements.
-        while let Some(mut announced) = subscriber.announced().await {
+        loop {
+            #[cfg(not(feature = "with_moq_draft18"))]
+            let next = subscriber.announced().await;
+            // Draft 18: inbound PUBLISH_NAMESPACE (renamed from ANNOUNCE)
+            #[cfg(feature = "with_moq_draft18")]
+            let next = subscriber.published_namespace().await;
+            let Some(mut announced) = next else { break };
+            #[cfg(not(feature = "with_moq_draft18"))]
             let namespace = announced.namespace.to_utf8_path();
+            #[cfg(feature = "with_moq_draft18")]
+            let namespace = announced.info.namespace.to_utf8_path();
             log::info!("Received namespace announcement: {}", namespace);
 
             // Get the callback from client inner
@@ -1995,6 +2166,15 @@ unsafe fn moq_subscribe_catalog_impl(
         }
     };
 
+    // Parse namespace
+    let track_namespace = match parse_full_track_name(&namespace_str, &track_name_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+
     let client_ref = &*client;
     let inner_result = client_ref.inner.lock();
     let inner = match inner_result {
@@ -2009,9 +2189,6 @@ unsafe fn moq_subscribe_catalog_impl(
         set_last_error("Not connected to MoQ server".to_string());
         return std::ptr::null_mut();
     }
-
-    // Parse namespace
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
 
     // Get subscriber (we need to clone it to use in async context)
     let subscriber_impl = match inner.subscriber.as_ref() {
@@ -2049,7 +2226,11 @@ unsafe fn moq_subscribe_catalog_impl(
     });
 
     // Get the track reader from TracksReader
-    let track_reader = match tracks_reader.subscribe(&track_name_str) {
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let track_reader = tracks_reader.subscribe(&track_name_str);
+    #[cfg(feature = "with_moq_draft18")]
+    let track_reader = tracks_reader.subscribe(track_namespace.clone(), &track_name_str);
+    let track_reader = match track_reader {
         Some(tr) => tr,
         None => {
             set_last_error("Failed to get track reader for catalog (no track available)".to_string());
@@ -2365,7 +2546,13 @@ pub extern "C" fn moq_version() -> *const c_char {
         VERSION.as_ptr() as *const c_char
     }
     
-    #[cfg(not(any(feature = "with_moq", feature = "with_moq_draft07")))]
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        const VERSION: &[u8] = b"moq_ffi 0.1.0 (IETF Draft 18)\0";
+        VERSION.as_ptr() as *const c_char
+    }
+    
+    #[cfg(not(any(feature = "with_moq", feature = "with_moq_draft07", feature = "with_moq_draft18")))]
     {
         // Stub build - no MoQ transport
         const VERSION: &[u8] = b"moq_ffi 0.1.0 (stub)\0";
@@ -3608,6 +3795,131 @@ mod tests {
             assert!(duration.as_secs() < 1, 
                 "Should fail immediately when not connected, not wait for timeout");
             
+            unsafe { moq_client_destroy(client); }
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Draft 18 Specific Tests
+     * ─────────────────────────────────────────────── */
+
+    #[cfg(feature = "with_moq_draft18")]
+    mod draft18 {
+        use super::*;
+
+        fn last_error_string() -> String {
+            let ptr = moq_last_error();
+            if ptr.is_null() {
+                return String::new();
+            }
+            unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() }
+        }
+
+        fn take_message(result: MoqResult) -> String {
+            if result.message.is_null() {
+                return String::new();
+            }
+            let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(result.message); }
+            message
+        }
+
+        #[test]
+        fn test_version_names_draft_18() {
+            let version = unsafe { CStr::from_ptr(moq_version()).to_string_lossy().to_string() };
+            assert_eq!(version, "moq_ffi 0.1.0 (IETF Draft 18)");
+        }
+
+        #[test]
+        fn test_url_for_log_keeps_only_scheme_host_and_port() {
+            let url = url::Url::parse("https://relay.example.com/SECRET-TOKEN?key=SECRET-QUERY").unwrap();
+            assert_eq!(url_for_log(&url), "https://relay.example.com:443");
+
+            let url = url::Url::parse("https://127.0.0.1:4443/SECRET-TOKEN").unwrap();
+            assert_eq!(url_for_log(&url), "https://127.0.0.1:4443");
+        }
+
+        #[test]
+        fn test_invalid_scheme_error_does_not_echo_url() {
+            let client = moq_client_create();
+            let url = CString::new("http://relay.example.com/SECRET-TOKEN").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument);
+            let message = take_message(result);
+            assert!(!message.contains("SECRET-TOKEN"), "result message leaks URL: {}", message);
+            let last_error = last_error_string();
+            assert!(!last_error.contains("SECRET-TOKEN"), "last error leaks URL: {}", last_error);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_connect_rejects_unusable_path_without_dialing() {
+            // draft-18 sessions refuse connection paths with empty segments or
+            // percent-encoding (url::Url already removes dot segments).
+            // Port 9 (discard) on loopback: a dial attempt would not answer quickly.
+            for bad in ["https://127.0.0.1:9/a//b", "https://127.0.0.1:9/a%2Fb"] {
+                let client = moq_client_create();
+                let url = CString::new(bad).unwrap();
+                let start = std::time::Instant::now();
+                let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+                assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument, "{}", bad);
+                assert!(start.elapsed().as_secs() < 2, "{} should fail before dialing", bad);
+                let message = take_message(result);
+                assert!(message.to_lowercase().contains("path"), "{}: {}", bad, message);
+                unsafe { moq_client_destroy(client); }
+            }
+        }
+
+        #[test]
+        fn test_announce_rejects_namespace_with_empty_field() {
+            let client = moq_client_create();
+            for bad in ["", "/mocap", "mocap//default", "mocap/"] {
+                let namespace = CString::new(bad).unwrap();
+                let result = unsafe { moq_announce_namespace(client, namespace.as_ptr()) };
+                assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument, "namespace {:?}", bad);
+                take_message(result);
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_announce_accepts_valid_namespace_shape() {
+            // A well-formed namespace still reaches the connection check.
+            let client = moq_client_create();
+            let namespace = CString::new("mocap/default").unwrap();
+            let result = unsafe { moq_announce_namespace(client, namespace.as_ptr()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorNotConnected);
+            take_message(result);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_publisher_and_subscriber_reject_invalid_names() {
+            let client = moq_client_create();
+            let bad_namespace = CString::new("mocap//default").unwrap();
+            let track = CString::new("primary").unwrap();
+
+            let publisher = unsafe {
+                moq_create_publisher_ex(client, bad_namespace.as_ptr(), track.as_ptr(), MoqDeliveryMode::MoqDeliveryStream)
+            };
+            assert!(publisher.is_null());
+            assert!(last_error_string().contains("namespace"), "{}", last_error_string());
+
+            let subscriber = unsafe {
+                moq_subscribe(client, bad_namespace.as_ptr(), track.as_ptr(), None, std::ptr::null_mut())
+            };
+            assert!(subscriber.is_null());
+            assert!(last_error_string().contains("namespace"), "{}", last_error_string());
+
+            // Full Track Name (namespace + track name) is limited to 4096 bytes.
+            let namespace = CString::new("mocap/default").unwrap();
+            let long_track = CString::new("t".repeat(4096)).unwrap();
+            let subscriber = unsafe {
+                moq_subscribe(client, namespace.as_ptr(), long_track.as_ptr(), None, std::ptr::null_mut())
+            };
+            assert!(subscriber.is_null());
+            assert!(last_error_string().contains("4096"), "{}", last_error_string());
+
             unsafe { moq_client_destroy(client); }
         }
     }
