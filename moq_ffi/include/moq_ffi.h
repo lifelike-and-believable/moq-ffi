@@ -601,6 +601,28 @@ MOQ_API const char* moq_version(void);
 /**
  * Get the last error message for the current thread
  * @return Error message string (do not free) or NULL if no error
+ *
+ * @note The value is only meaningful immediately after a call that failed
+ *       on the same thread. A later successful call does not clear it: it
+ *       keeps returning the last failure's text until another failure
+ *       replaces it. Check the failing call's own result first, then read
+ *       this. The returned pointer is valid until the next failure on this
+ *       thread.
+ * @note It is set, on the calling thread, when one of these fails:
+ *       moq_connect() (result code not MOQ_OK), moq_disconnect() (NULL
+ *       client), moq_announce_namespace() (result code not MOQ_OK),
+ *       moq_create_publisher() / moq_create_publisher_ex() (NULL returned),
+ *       moq_publish_data() (result code not MOQ_OK), moq_subscribe() /
+ *       moq_subscribe_catalog() (NULL returned), and, in the Draft 18 build,
+ *       moq_is_subscribed() (false for a subscriber that was not
+ *       unsubscribed: the reason the subscription is not active).
+ *       moq_unsubscribe() and moq_subscribe_announces() report errors only
+ *       through their result.
+ * @note It is also set on the library thread that reports the end of a
+ *       session, immediately before the connection callback is invoked with
+ *       MOQ_STATE_FAILED or MOQ_STATE_DISCONNECTED for a session that ended
+ *       on its own: inside that callback it returns "Session ended: ...".
+ * @note The text never contains the relay URL's path (Draft 18).
  */
 MOQ_API const char* moq_last_error(void);
 
