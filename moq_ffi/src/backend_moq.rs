@@ -142,11 +142,98 @@ struct ClientInner {
     announce_user_data: usize,
     // Handle to announce listener task
     announce_task: Option<tokio::task::JoinHandle<()>>,
+    // Bumped by every successful connect, disconnect and destroy, so a session
+    // run task only reports the end of the session it was started for
+    session_generation: u64,
 }
 
 #[repr(C)]
 pub struct MoqClient {
     inner: Arc<Mutex<ClientInner>>,
+    callback_gate: Arc<CallbackGate>,
+}
+
+/// Serializes connection-state callbacks that run off the caller's thread
+/// (CONNECTED, session end) with moq_disconnect and moq_client_destroy, so
+/// that neither returns while such a callback is running. Callbacks run
+/// without the client lock held; a callback may call back into the library,
+/// and a re-entrant call on the callback's own thread does not wait.
+#[derive(Default)]
+struct CallbackGate {
+    lock: Mutex<()>,
+    owner: Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl CallbackGate {
+    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        let me = std::thread::current().id();
+        let owned_here = *self.owner.lock().unwrap_or_else(|p| p.into_inner()) == Some(me);
+        if owned_here {
+            return f();
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(me);
+        let result = f();
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        result
+    }
+}
+
+fn invoke_connection_callback(callback: MoqConnectionCallback, user_data: usize, state: MoqConnectionState) {
+    if let Some(callback) = callback {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unsafe { callback(user_data as *mut std::ffi::c_void, state) };
+        }));
+    }
+}
+
+/// Clears the session-bound client state when the session for `generation`
+/// has ended on its own, then reports `state` through the connection callback.
+/// Does nothing if the caller already disconnected, reconnected or destroyed
+/// the client (the generation moved on).
+fn report_session_end(
+    client: &Mutex<ClientInner>,
+    gate: &CallbackGate,
+    generation: u64,
+    state: MoqConnectionState,
+) {
+    gate.run(|| {
+        let (callback, user_data) = {
+            let mut inner = client.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.session_generation != generation || !inner.connected {
+                return;
+            }
+            inner.connected = false;
+            inner.url = None;
+            inner.publisher = None;
+            inner.subscriber = None;
+            inner.announced_namespaces.clear();
+            // This is the run task's own handle; dropping it only detaches.
+            inner.session_task = None;
+            (inner.connection_callback, inner.connection_user_data)
+        };
+        invoke_connection_callback(callback, user_data, state);
+    });
+}
+
+/// Runs the MoQ session and reports its end to the client.
+async fn run_session(
+    session: Session,
+    client: Arc<Mutex<ClientInner>>,
+    gate: Arc<CallbackGate>,
+    generation: u64,
+) {
+    let state = match session.run().await {
+        Ok(()) => {
+            log::info!("MoQ session ended");
+            MoqConnectionState::MoqStateDisconnected
+        }
+        Err(e) => {
+            log::error!("MoQ session error: {}", e);
+            MoqConnectionState::MoqStateFailed
+        }
+    };
+    report_session_end(&client, &gate, generation, state);
 }
 
 enum PublisherMode {
@@ -428,7 +515,9 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 announce_callback: None,
                 announce_user_data: 0,
                 announce_task: None,
+                session_generation: 0,
             })),
+            callback_gate: Arc::new(CallbackGate::default()),
         };
         Box::into_raw(Box::new(client))
     }).unwrap_or_else(|_| {
@@ -456,7 +545,10 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
             let client_box = Box::from_raw(client);
             
             // Clean up resources properly
-            if let Ok(mut inner) = client_box.inner.lock() {
+            {
+                let mut inner = client_box.inner.lock().unwrap_or_else(|p| p.into_inner());
+                // Stops a session run task from reporting after destroy
+                inner.session_generation += 1;
                 // Abort session task if running
                 if let Some(task) = inner.session_task.take() {
                     task.abort();
@@ -467,7 +559,10 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
                 inner.subscriber = None;
                 inner.session = None;
                 inner.connected = false;
+                inner.url = None;
             }
+            // Wait for a connection callback still running on another thread
+            client_box.callback_gate.run(|| ());
             
             drop(client_box);
         }
@@ -593,6 +688,13 @@ unsafe fn moq_connect_impl(
     inner.connection_user_data = user_data as usize;
     inner.url = Some(url_str.clone());
 
+    // CRITICAL: Drop the mutex guard before invoking callbacks or starting
+    // async operations: a callback may call back into the library, and the
+    // async block needs to be able to lock the mutex to update state
+    let client_inner = client_ref.inner.clone();
+    let callback_gate = client_ref.callback_gate.clone();
+    drop(inner); // Explicitly drop the MutexGuard
+
     // Notify connecting state (with panic protection)
     if let Some(callback) = connection_callback {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -622,11 +724,6 @@ unsafe fn moq_connect_impl(
     #[cfg(not(feature = "with_moq_draft18"))]
     let url_for_log = url_str.clone();
 
-    // CRITICAL: Drop the mutex guard before async operations to prevent deadlock
-    // The async block needs to be able to lock the mutex to update state
-    let client_inner = client_ref.inner.clone();
-    drop(inner); // Explicitly drop the MutexGuard
-    
     // Establish WebTransport connection over QUIC asynchronously
     // Priority: Draft 07 (CloudFlare production relay)
     // Both Draft 07 and Draft 14 use WebTransport over QUIC
@@ -790,29 +887,34 @@ unsafe fn moq_connect_impl(
         log::info!("MoQ session established");
         log::debug!("🔍 [CONNECT] MoQ session handshake complete");
 
-        // Store session and publisher/subscriber
-        let mut inner = client_inner.lock()
-            .map_err(|e| format!("Failed to lock client mutex: {}", e))?;
-        inner.publisher = Some(publisher);
-        inner.subscriber = Some(subscriber);
-        inner.connected = true;
+        // Holding the gate until CONNECTED has been delivered keeps a session
+        // that ends at once from reporting its end before CONNECTED.
+        callback_gate.run(|| {
+            // Store session and publisher/subscriber
+            let mut inner = client_inner.lock()
+                .map_err(|e| format!("Failed to lock client mutex: {}", e))?;
+            inner.publisher = Some(publisher);
+            inner.subscriber = Some(subscriber);
+            inner.connected = true;
+            inner.session_generation += 1;
 
-        // Notify connection success via callback (with panic protection)
-        if let Some(callback) = inner.connection_callback {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(inner.connection_user_data as *mut std::ffi::c_void, MoqConnectionState::MoqStateConnected);
-            }));
-        }
+            // Spawn task to run the session; it reports the session's end
+            let task = RUNTIME.spawn(run_session(
+                moq_session,
+                client_inner.clone(),
+                callback_gate.clone(),
+                inner.session_generation,
+            ));
+            inner.session_task = Some(task);
 
-        // Spawn task to run the session
-        let task = RUNTIME.spawn(async move {
-            if let Err(e) = moq_session.run().await {
-                log::error!("MoQ session error: {}", e);
-            }
-        });
-        inner.session_task = Some(task);
+            let callback = inner.connection_callback;
+            let callback_user_data = inner.connection_user_data;
+            drop(inner);
 
-        Ok::<(), String>(())
+            // Notify connection success outside the lock, on this (the caller's) thread
+            invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateConnected);
+            Ok::<(), String>(())
+        })
         }).await {
             Ok(result) => {
                 log::debug!("🔍 [CONNECT] Timeout wrapper completed with result");
@@ -849,6 +951,7 @@ unsafe fn moq_connect_impl(
             inner.url = None;
             inner.connection_callback = None;
             inner.connection_user_data = 0;
+            drop(inner);
             
             if let Some(callback) = connection_callback {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -895,6 +998,9 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
             }
         };
 
+        // Stops the session run task from also reporting the session's end
+        inner.session_generation += 1;
+
         // Abort session task if running
         if let Some(task) = inner.session_task.take() {
             task.abort();
@@ -908,12 +1014,15 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
         inner.connected = false;
         inner.url = None;
 
-        // Notify disconnected state (with panic protection)
-        if let Some(callback) = inner.connection_callback {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(inner.connection_user_data as *mut std::ffi::c_void, MoqConnectionState::MoqStateDisconnected);
-            }));
-        }
+        let callback = inner.connection_callback;
+        let callback_user_data = inner.connection_user_data;
+        drop(inner);
+
+        // Notify disconnected state outside the lock, after any connection
+        // callback still running on another thread has finished
+        client_ref.callback_gate.run(|| {
+            invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateDisconnected);
+        });
 
         log::info!("Disconnected from MoQ server");
         make_ok_result()
@@ -3803,6 +3912,160 @@ mod tests {
             assert!(duration.as_secs() < 1, 
                 "Should fail immediately when not connected, not wait for timeout");
             
+            unsafe { moq_client_destroy(client); }
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Session End Reporting Tests
+     * ─────────────────────────────────────────────── */
+
+    mod session_end {
+        use super::*;
+
+        /// Records connection states; optionally calls back into the library.
+        struct Recorder {
+            states: Mutex<Vec<MoqConnectionState>>,
+            client: std::sync::atomic::AtomicPtr<MoqClient>,
+            disconnect_on_failed: bool,
+            connected_seen_in_callback: Mutex<Option<bool>>,
+        }
+
+        impl Recorder {
+            fn new(disconnect_on_failed: bool) -> Self {
+                Recorder {
+                    states: Mutex::new(Vec::new()),
+                    client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                    disconnect_on_failed,
+                    connected_seen_in_callback: Mutex::new(None),
+                }
+            }
+            fn states(&self) -> Vec<MoqConnectionState> {
+                self.states.lock().unwrap().clone()
+            }
+        }
+
+        unsafe extern "C" fn record(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+            let recorder = &*(user_data as *const Recorder);
+            recorder.states.lock().unwrap().push(state);
+            let client = recorder.client.load(std::sync::atomic::Ordering::SeqCst);
+            if state == MoqConnectionState::MoqStateFailed && !client.is_null() {
+                // Re-entrant calls from the callback must not deadlock.
+                *recorder.connected_seen_in_callback.lock().unwrap() = Some(moq_is_connected(client));
+                if recorder.disconnect_on_failed {
+                    let result = moq_disconnect(client);
+                    if !result.message.is_null() {
+                        moq_free_str(result.message);
+                    }
+                }
+            }
+        }
+
+        /// A client as a successful connect leaves it: connected, with a callback
+        /// and a session of the returned generation.
+        fn connected_client(recorder: &Recorder) -> (*mut MoqClient, u64) {
+            let client = moq_client_create();
+            recorder.client.store(client, std::sync::atomic::Ordering::SeqCst);
+            let mut inner = unsafe { (*client).inner.lock().unwrap() };
+            inner.connected = true;
+            inner.url = Some("https://relay.example.com/TOKEN".to_string());
+            inner.connection_callback = Some(record);
+            inner.connection_user_data = recorder as *const Recorder as usize;
+            inner.session_generation += 1;
+            let generation = inner.session_generation;
+            drop(inner);
+            (client, generation)
+        }
+
+        fn end_session(client: *mut MoqClient, generation: u64, state: MoqConnectionState) {
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            report_session_end(&inner, &gate, generation, state);
+        }
+
+        #[test]
+        fn test_session_error_reports_failed_and_clears_state() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            end_session(client, generation, MoqConnectionState::MoqStateFailed);
+            assert_eq!(recorder.states(), vec![MoqConnectionState::MoqStateFailed]);
+            assert!(!unsafe { moq_is_connected(client) });
+            assert_eq!(*recorder.connected_seen_in_callback.lock().unwrap(), Some(false));
+            assert!(unsafe { (*client).inner.lock().unwrap().url.is_none() }, "URL kept after session end");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_clean_session_end_reports_disconnected() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            end_session(client, generation, MoqConnectionState::MoqStateDisconnected);
+            assert_eq!(recorder.states(), vec![MoqConnectionState::MoqStateDisconnected]);
+            assert!(!unsafe { moq_is_connected(client) });
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_no_report_after_caller_disconnected() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            // The run task of the old session ends after disconnect returned.
+            end_session(client, generation, MoqConnectionState::MoqStateFailed);
+            assert_eq!(recorder.states(), vec![MoqConnectionState::MoqStateDisconnected]);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_no_report_after_destroy() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            unsafe { moq_client_destroy(client); }
+            report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed);
+            assert!(recorder.states().is_empty());
+        }
+
+        #[test]
+        fn test_disconnect_from_failed_callback_does_not_deadlock() {
+            let recorder = Recorder::new(true);
+            let (client, generation) = connected_client(&recorder);
+            end_session(client, generation, MoqConnectionState::MoqStateFailed);
+            assert_eq!(
+                recorder.states(),
+                vec![MoqConnectionState::MoqStateFailed, MoqConnectionState::MoqStateDisconnected]
+            );
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_disconnect_waits_for_running_session_end_callback() {
+            // A session-end callback runs on a runtime thread; a disconnect from
+            // another thread must not return until it has finished.
+            static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            unsafe extern "C" fn slow(_user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+                if state == MoqConnectionState::MoqStateFailed {
+                    ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            unsafe { (*client).inner.lock().unwrap().connection_callback = Some(slow); }
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            let ender = std::thread::spawn(move || {
+                report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed);
+            });
+            while !ENTERED.load(std::sync::atomic::Ordering::SeqCst) && !ender.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(ENTERED.load(std::sync::atomic::Ordering::SeqCst), "session end was not reported");
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            assert!(FINISHED.load(std::sync::atomic::Ordering::SeqCst), "disconnect returned while the callback ran");
+            ender.join().unwrap();
             unsafe { moq_client_destroy(client); }
         }
     }

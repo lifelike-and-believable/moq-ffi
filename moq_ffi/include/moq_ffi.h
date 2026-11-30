@@ -215,6 +215,17 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  * @return Result of the connection attempt
  * 
  * @note The build's draft must match the relay's; moq_version() names it.
+ * @note connection_callback: CONNECTING, then CONNECTED or FAILED, run on the
+ *       calling thread. If an established session later ends on its own (relay
+ *       closed it, network lost, token expired) the callback receives
+ *       MOQ_STATE_FAILED (session error) or MOQ_STATE_DISCONNECTED (clean close)
+ *       on a library thread, and moq_is_connected() returns false; call
+ *       moq_connect() again to reconnect. moq_disconnect() reports
+ *       MOQ_STATE_DISCONNECTED once and suppresses any later session-end report.
+ *       Callbacks run without internal locks held and may call into the library;
+ *       moq_disconnect() and moq_client_destroy() called from another thread wait
+ *       for a running callback to return, so a callback must not wait on a thread
+ *       that is calling them.
  * @note Draft 07 (with_moq_draft07): WebTransport only
  * @note Draft 14 (with_moq): WebTransport (raw QUIC planned for future release)
  * @note Draft 18 (with_moq_draft18, Cloudflare's hosted relay): WebTransport only.
