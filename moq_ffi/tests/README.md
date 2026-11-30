@@ -22,6 +22,10 @@ variables:
   appended as the URL path (`https://<relay>/<token>`). Publishing needs a
   publish+subscribe token.
 
+- `MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN` (optional): a subscribe-only token
+  for the same relay, used by `live_subscribe_only_token_cannot_announce`;
+  without it that test prints a skipped line and passes.
+
 The tests are `#[ignore]`d and run only with `--ignored`. With
 `MOQ_FFI_TEST_RELAY_URL` unset each test prints
 `skipped: MOQ_FFI_TEST_RELAY_URL not set` and passes. Each test is bounded
@@ -34,7 +38,8 @@ namespace per run; two namespaces stay isolated; an oversized datagram is
 refused while the track keeps delivering; unsubscribe then resubscribe;
 a subscriber started 2 s before the announce is accepted once the track is
 published and then receives everything; a sender that is replaced, or that
-recreates its publisher, is picked up again without repeats;
+recreates its publisher, is picked up again without repeats; an announce
+with a subscribe-only token is refused with the relay's error code;
 a clean disconnect reports DISCONNECTED once; a token with one character
 changed fails (only when a token is set; it fails if the relay accepts the
 wrong token).

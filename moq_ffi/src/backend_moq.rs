@@ -1269,6 +1269,7 @@ pub unsafe extern "C" fn moq_announce_namespace(
     })
 }
 
+#[cfg_attr(feature = "with_moq_draft18", allow(unreachable_code, unused_mut))]
 unsafe fn moq_announce_namespace_impl(
     client: *mut MoqClient,
     namespace: *const c_char,
@@ -1349,6 +1350,21 @@ unsafe fn moq_announce_namespace_impl(
             );
         }
     };
+
+    // Draft 18 waits for the relay's answer before reporting success;
+    // the rest of this function is the other drafts' unconfirmed announce.
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        let session_generation = inner.session_generation;
+        drop(inner);
+        return announce_confirmed(
+            client_ref.inner.clone(),
+            session_generation,
+            publisher,
+            track_namespace,
+            &namespace_str,
+        );
+    }
 
     // Create tracks for this namespace
     let (tracks_writer, _tracks_request, tracks_reader) = serve::Tracks::new(track_namespace.clone()).produce();
@@ -1740,7 +1756,7 @@ unsafe fn moq_publish_data_impl(
                         })
                 }
                 Err(e) => {
-                    Err(format!("Failed to create subgroup: {}", e))
+                    Err(describe_subgroup_error(&e.to_string()))
                 }
             }
         }
@@ -2589,6 +2605,188 @@ unsafe fn moq_subscribe_catalog_impl(
 
     log::info!("Subscribed to catalog {}/{}", namespace_str, track_name_str);
     Box::into_raw(Box::new(subscriber))
+}
+
+/// The message for a stream publish that could not open its subgroup.
+/// "cancelled" means nothing serves the track any more: every reader of the
+/// namespace's tracks is gone, which happens when the announce ended.
+fn describe_subgroup_error(error: &str) -> String {
+    if error == "cancelled" {
+        return "Failed to create subgroup: cancelled (the namespace is no longer announced: \
+                the relay refused or ended it, or the session ended)"
+            .to_string();
+    }
+    format!("Failed to create subgroup: {}", error)
+}
+
+/// How long moq_announce_namespace waits for the relay's answer.
+#[cfg(feature = "with_moq_draft18")]
+const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Text for a REQUEST_ERROR code (draft-18 request error registry).
+#[cfg(feature = "with_moq_draft18")]
+fn request_error_name(code: u64) -> &'static str {
+    match code {
+        0x0 => "INTERNAL_ERROR",
+        0x1 => "UNAUTHORIZED",
+        0x2 => "TIMEOUT",
+        0x3 => "NOT_SUPPORTED",
+        0x4 => "MALFORMED_AUTH_TOKEN",
+        0x5 => "EXPIRED_AUTH_TOKEN",
+        0x6 => "GOING_AWAY",
+        0x9 => "EXCESSIVE_LOAD",
+        0x10 => "DOES_NOT_EXIST",
+        0x19 => "DUPLICATE_SUBSCRIPTION",
+        0x20 => "UNINTERESTED",
+        0x30 => "PREFIX_OVERLAP",
+        0x31 => "NAMESPACE_TOO_LARGE",
+        _ => "unknown code",
+    }
+}
+
+/// Why the relay refused a PUBLISH_NAMESPACE.
+#[cfg(feature = "with_moq_draft18")]
+fn describe_announce_refusal(error: &serve::ServeError) -> String {
+    match error {
+        // moq-relay-ietf answers a connection that may not publish with UNINTERESTED
+        serve::ServeError::Closed(code) if *code == 0x1 || *code == 0x20 => format!(
+            "Relay refused the namespace: {} (0x{:x}); this connection may not be allowed to publish",
+            request_error_name(*code),
+            code
+        ),
+        serve::ServeError::Closed(code) => {
+            format!("Relay refused the namespace: {} (0x{:x})", request_error_name(*code), code)
+        }
+        other => format!("Relay refused the namespace: {}", other),
+    }
+}
+
+/// Serves the SUBSCRIBE and TRACK_STATUS requests the relay sends for an
+/// accepted namespace, until the relay or the session ends it. Follows
+/// moq-transport's Publisher::publish_namespace, which does the same after
+/// sending the request but never reports the relay's answer.
+#[cfg(feature = "with_moq_draft18")]
+async fn serve_namespace(
+    request: moq::session::PublishNamespace,
+    tracks: serve::TracksReader,
+) -> Result<(), serve::ServeError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut subscribe_tasks = FuturesUnordered::new();
+    let mut status_tasks = FuturesUnordered::new();
+    let mut subscribe_done = false;
+    let mut status_done = false;
+
+    loop {
+        tokio::select! {
+            res = request.subscribed(), if !subscribe_done => {
+                match res? {
+                    Some(subscribed) => {
+                        let tracks = tracks.clone();
+                        subscribe_tasks.push(async move {
+                            if let Err(err) = MoqTransportPublisher::serve_subscribe(subscribed, tracks).await {
+                                log::warn!("Failed serving subscribe: {}", err);
+                            }
+                        });
+                    }
+                    None => subscribe_done = true,
+                }
+            },
+            res = request.track_status_requested(), if !status_done => {
+                match res? {
+                    Some(status) => {
+                        let tracks = tracks.clone();
+                        status_tasks.push(async move {
+                            if let Err(err) = MoqTransportPublisher::serve_track_status(status, tracks).await {
+                                log::warn!("Failed serving track status request: {}", err);
+                            }
+                        });
+                    }
+                    None => status_done = true,
+                }
+            },
+            Some(()) = subscribe_tasks.next() => {},
+            Some(()) = status_tasks.next() => {},
+            else => return Ok(()),
+        }
+    }
+}
+
+/// Sends PUBLISH_NAMESPACE, waits (bounded) for the relay's answer and, when
+/// the relay accepts, registers the namespace and starts serving it.
+#[cfg(feature = "with_moq_draft18")]
+fn announce_confirmed(
+    client: Arc<Mutex<ClientInner>>,
+    session_generation: u64,
+    mut publisher: MoqTransportPublisher,
+    namespace: TrackNamespace,
+    namespace_str: &str,
+) -> MoqResult {
+    // Waiting blocks on the runtime, which a runtime thread cannot do.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let message = "moq_announce_namespace cannot be called from a data or catalog callback";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorUnsupported, message);
+    }
+
+    let request_namespace = namespace.clone();
+    let answer = RUNTIME.block_on(async move {
+        timeout(ANNOUNCE_TIMEOUT, async move {
+            let request = publisher
+                .publish_namespace_start(request_namespace)
+                .await
+                .map_err(|e| format!("Failed to send the announce: {}", e))?;
+            request.ok().await.map_err(|e| describe_announce_refusal(&e))?;
+            Ok::<_, String>(request)
+        })
+        .await
+    });
+
+    let request = match answer {
+        Ok(Ok(request)) => request,
+        Ok(Err(reason)) => {
+            log::error!("Announce of {} failed: {}", namespace_str, reason);
+            set_last_error(reason.clone());
+            return make_error_result(MoqResultCode::MoqErrorConnectionFailed, &reason);
+        }
+        // Dropping the unanswered request cancelled it.
+        Err(_) => {
+            let message = format!(
+                "Relay did not answer the announce within {} seconds",
+                ANNOUNCE_TIMEOUT.as_secs()
+            );
+            log::error!("Announce of {} failed: {}", namespace_str, message);
+            set_last_error(message.clone());
+            return make_error_result(MoqResultCode::MoqErrorTimeout, &message);
+        }
+    };
+
+    let (tracks_writer, _tracks_request, tracks_reader) = serve::Tracks::new(namespace.clone()).produce();
+    {
+        let mut inner = client.lock().unwrap_or_else(|p| p.into_inner());
+        if !inner.connected || inner.session_generation != session_generation {
+            set_last_error("Not connected to MoQ server".to_string());
+            return make_error_result(MoqResultCode::MoqErrorNotConnected, "Not connected to MoQ server");
+        }
+        inner.announced_namespaces.insert(namespace.clone(), tracks_writer);
+    }
+
+    let log_name = namespace_str.to_string();
+    RUNTIME.spawn(async move {
+        match serve_namespace(request, tracks_reader).await {
+            Ok(()) => log::info!("Namespace {} is no longer announced", log_name),
+            Err(e) => log::error!("Namespace {} ended: {}", log_name, e),
+        }
+        // The relay or the session ended the namespace: forget it, so that it
+        // can be announced again and publishers are not created for it.
+        let mut inner = client.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.session_generation == session_generation {
+            inner.announced_namespaces.remove(&namespace);
+        }
+    });
+
+    log::info!("Announced namespace: {}", namespace_str);
+    make_ok_result()
 }
 
 /// First delay before a refused or ended subscription is tried again.
@@ -4557,6 +4755,15 @@ mod tests {
 
     mod subscriber_callbacks {
         use super::*;
+
+        #[test]
+        fn test_cancelled_subgroup_error_says_the_namespace_is_gone() {
+            let text = describe_subgroup_error("cancelled");
+            assert!(text.starts_with("Failed to create subgroup: cancelled"), "{}", text);
+            assert!(text.contains("no longer announced"), "{}", text);
+            assert_eq!(describe_subgroup_error("closed, code=3"), "Failed to create subgroup: closed, code=3");
+        }
+
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         unsafe extern "C" fn count_data(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
@@ -4715,6 +4922,16 @@ mod tests {
                 inactive_reason: None,
             }));
             (Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() })), inner)
+        }
+
+        #[test]
+        fn test_announce_refusal_names_the_relays_code() {
+            let text = describe_announce_refusal(&serve::ServeError::Closed(0x1));
+            assert!(text.contains("UNAUTHORIZED (0x1)"), "{}", text);
+            let text = describe_announce_refusal(&serve::ServeError::Closed(0x20));
+            assert!(text.contains("UNINTERESTED (0x20)"), "{}", text);
+            let text = describe_announce_refusal(&serve::ServeError::Closed(0x77));
+            assert!(text.contains("unknown code (0x77)"), "{}", text);
         }
 
         #[test]

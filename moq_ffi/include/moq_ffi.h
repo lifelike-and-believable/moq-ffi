@@ -274,6 +274,23 @@ MOQ_API bool moq_is_connected(const MoqClient* client);
  * @param namespace_str Namespace to announce
  * @return Result of the announcement
  *
+ * @note Draft 18: the call waits for the relay's answer, normally one round
+ *       trip, at most 5 seconds, and must not be made from a data or catalog
+ *       callback (MOQ_ERROR_UNSUPPORTED). It returns
+ *       - MOQ_OK once the relay accepted the namespace;
+ *       - MOQ_ERROR_CONNECTION_FAILED if the relay refused it, with the
+ *         relay's error code in the message, e.g. "Relay refused the
+ *         namespace: UNINTERESTED (0x20); this connection may not be allowed
+ *         to publish" (what a connection with a subscribe-only token gets
+ *         from moq-relay-ietf). The session stays connected;
+ *       - MOQ_ERROR_TIMEOUT if the relay did not answer in time; the request
+ *         is withdrawn and the call may be repeated.
+ *       On any error the namespace is not announced and
+ *       moq_create_publisher_ex() for it returns NULL. If the relay ends an
+ *       accepted namespace later, it may be announced again.
+ * @note Draft 07 and Draft 14: returns MOQ_OK once the request is queued; a
+ *       refusal by the relay is not reported, and publishing then fails with
+ *       "Failed to create subgroup: cancelled ...".
  * @note Draft 18: the announcement is sent as PUBLISH_NAMESPACE. Namespaces
  *       with an empty field (e.g. "", "a//b", "/a", "a/") are rejected with
  *       MOQ_ERROR_INVALID_ARGUMENT; at most 32 fields. The same rules apply

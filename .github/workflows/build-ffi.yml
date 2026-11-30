@@ -260,6 +260,8 @@ jobs:
         shell: bash
         env:
           MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
+          # Optional subscribe-only token; its test skips when the secret is absent
+          MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN }}
         run: |
           cd moq_ffi
           cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1

@@ -26,6 +26,8 @@ use moq_ffi::*;
 
 const URL_VAR: &str = "MOQ_FFI_TEST_RELAY_URL";
 const TOKEN_VAR: &str = "MOQ_FFI_TEST_RELAY_TOKEN";
+/// Optional: a subscribe-only token, for the test that publishing is refused.
+const SUBSCRIBE_TOKEN_VAR: &str = "MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN";
 
 /// Upper bound for one test; moq_connect alone may take its 30 s timeout.
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -697,6 +699,48 @@ fn live_wrong_token_fails() {
             moq_client_destroy(ptr);
         }
         assert!(outcome.is_some(), "relay accepted a modified token and kept the session for 10 s");
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN and run with --ignored"]
+fn live_subscribe_only_token_cannot_announce() {
+    bounded("live_subscribe_only_token_cannot_announce", |relay| {
+        let token = match std::env::var(SUBSCRIBE_TOKEN_VAR) {
+            Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => {
+                println!("live_subscribe_only_token_cannot_announce: skipped: {} not set", SUBSCRIBE_TOKEN_VAR);
+                return;
+            }
+        };
+        let base = match &relay.token {
+            Some(t) => relay.url.strip_suffix(t.as_str()).unwrap_or(&relay.url).trim_end_matches('/').to_string(),
+            None => relay.url.clone(),
+        };
+        let read_only = Relay {
+            url: format!("{}/{}", base, token),
+            token: Some(token),
+            display: relay.display.clone(),
+        };
+        let client = Client::connect(&read_only, "subscribe-only");
+        let namespace = unique_namespace();
+        let ns = CString::new(namespace.as_str()).unwrap();
+        let start = Instant::now();
+        let (code, message) = describe(&read_only, unsafe { moq_announce_namespace(client.ptr, ns.as_ptr()) });
+        println!("announce with a subscribe-only token -> {:?} after {:.2?}: {}", code, start.elapsed(), message);
+        assert_ne!(code, MoqResultCode::MoqOk, "announce succeeded with a subscribe-only token");
+        assert!(unsafe { moq_is_connected(client.ptr) }, "refused announce ended the session");
+
+        // The namespace is not left half-announced: a publisher cannot be made for it.
+        let track = CString::new("primary").unwrap();
+        let publisher = unsafe {
+            moq_create_publisher_ex(client.ptr, ns.as_ptr(), track.as_ptr(), MoqDeliveryMode::MoqDeliveryStream)
+        };
+        if !publisher.is_null() {
+            unsafe { moq_publisher_destroy(publisher) };
+            panic!("publisher created for a namespace the relay refused");
+        }
+        println!("publisher for the refused namespace: none ({})", last_error(&read_only));
     });
 }
 
