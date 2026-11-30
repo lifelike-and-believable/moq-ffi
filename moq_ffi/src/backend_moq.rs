@@ -5127,6 +5127,12 @@ mod tests {
             assert_eq!(encoded.redact("bad token abc%2Fdef%3D%3D here"), "bad token <redacted> here");
             assert_eq!(encoded.redact("path seg+ment"), "path <redacted>");
             assert_eq!(encoded.redact("value a b c d"), "value <redacted>");
+            // An escape that ends the text is decoded too.
+            assert_eq!(percent_decode("abc%3D", false), "abc=");
+            assert_eq!(percent_decode("%2F", false), "/");
+            assert_eq!(percent_decode("abc%3", false), "abc%3");
+            assert_eq!(percent_decode("abc%", false), "abc%");
+            assert_eq!(percent_decode("a+b%20c", true), "a b c");
             // A query key is an ordinary word, not a secret.
             let keyed = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/?token=QUERYSECRET").unwrap());
             assert_eq!(keyed.redact("malformed auth token QUERYSECRET"), "malformed auth token <redacted>");
