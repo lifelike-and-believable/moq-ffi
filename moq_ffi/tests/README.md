@@ -41,7 +41,9 @@ continuously, a receiver that joins late and resubscribes twice gets every
 object once and in order (stream and datagram);
 a subscriber started 2 s before the announce is accepted once the track is
 published and then receives everything; a sender that is replaced, or that
-recreates its publisher, is picked up again without repeats; an announce
+recreates its publisher, is picked up again from its first object and without
+repeats, in stream and in datagram mode (the new publisher's object numbers
+start again below the old one's); an announce
 with a subscribe-only token returns at once and its refusal, with the
 relay's error code, reaches the publisher;
 a clean disconnect reports DISCONNECTED once; a token with one character

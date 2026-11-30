@@ -658,12 +658,13 @@ fn live_subscribe_before_announce() {
     });
 }
 
-#[test]
-#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
-fn live_publisher_restart_resumes() {
-    bounded("live_publisher_restart_resumes", |relay| {
+/// A sender is replaced by a new client, then recreates its publisher. Each
+/// new publisher numbers its objects from the start again (stream: group 0,
+/// datagram: object 0 of group 0), below what the first sender reached; the
+/// waiting subscriber must still get every new sender's FIRST objects.
+fn publisher_restart_resumes(relay: Relay, mode: MoqDeliveryMode) {
+    {
         let namespace = unique_namespace();
-        let mode = MoqDeliveryMode::MoqDeliveryStream;
         let sub_client = Client::connect(&relay, "sub");
 
         let first_sender = Client::connect(&relay, "pub1");
@@ -672,7 +673,9 @@ fn live_publisher_restart_resumes() {
         std::thread::sleep(SETTLE);
         let subscription = Subscription::new(&sub_client, &namespace, "primary");
         assert!(subscription.wait_active(RESUBSCRIBE), "first subscription was not accepted");
-        let batch1: Vec<Vec<u8>> = (1..=5u8).map(|k| payload(6, k, 64)).collect();
+        // More objects than the later senders publish, so that their object
+        // numbers all lie below the largest this sender reached.
+        let batch1: Vec<Vec<u8>> = (1..=20u8).map(|k| payload(6, k, 64)).collect();
         for p in &batch1 {
             describe(&relay, publisher.publish(p, mode));
             std::thread::sleep(Duration::from_millis(50));
@@ -704,7 +707,7 @@ fn live_publisher_restart_resumes() {
             RESUBSCRIBE
         );
         println!("subscription accepted again {:.2?} after the new announce", waited.elapsed());
-        let batch2: Vec<Vec<u8>> = (11..=15u8).map(|k| payload(6, k, 64)).collect();
+        let batch2: Vec<Vec<u8>> = (31..=35u8).map(|k| payload(6, k, 64)).collect();
         for p in &batch2 {
             describe(&relay, publisher.publish(p, mode));
             std::thread::sleep(Duration::from_millis(50));
@@ -721,22 +724,38 @@ fn live_publisher_restart_resumes() {
             "subscriber did not pick the recreated publisher up within {:?}",
             RESUBSCRIBE
         );
-        let batch3: Vec<Vec<u8>> = (21..=25u8).map(|k| payload(6, k, 64)).collect();
+        let batch3: Vec<Vec<u8>> = (41..=45u8).map(|k| payload(6, k, 64)).collect();
         for p in &batch3 {
             describe(&relay, publisher.publish(p, mode));
             std::thread::sleep(Duration::from_millis(50));
         }
-        subscription.wait_for(15, DELIVERY);
+        subscription.wait_for(30, DELIVERY);
 
         let received = subscription.sink.take();
         let expected: Vec<Vec<u8>> = batch1.into_iter().chain(batch2).chain(batch3).collect();
-        println!("received sequence {:?}", first_bytes(&received));
+        println!("{:?}: received sequence {:?}", mode, first_bytes(&received));
         assert!(
             received == expected,
-            "expected each sender's payloads once, in order: got {:?}, want {:?}",
+            "expected each sender's payloads once, in order, from its first: got {:?}, want {:?}",
             first_bytes(&received),
             first_bytes(&expected)
         );
+    }
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_publisher_restart_resumes() {
+    bounded("live_publisher_restart_resumes", |relay| {
+        publisher_restart_resumes(relay, MoqDeliveryMode::MoqDeliveryStream)
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_datagram_publisher_restart_resumes() {
+    bounded("live_datagram_publisher_restart_resumes", |relay| {
+        publisher_restart_resumes(relay, MoqDeliveryMode::MoqDeliveryDatagram)
     });
 }
 
