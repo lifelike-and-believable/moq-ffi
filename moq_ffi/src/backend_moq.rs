@@ -146,9 +146,83 @@ struct ClientInner {
     // WebTransport session handle, used to size datagrams
     #[cfg(feature = "with_moq_draft18")]
     datagram_session: Option<web_transport_quinn::Session>,
+    // State shared with the current session's background tasks
+    #[cfg(feature = "with_moq_draft18")]
+    session_shared: Option<Arc<SessionShared>>,
     // Bumped by every successful connect, disconnect and destroy, so a session
     // run task only reports the end of the session it was started for
     session_generation: u64,
+}
+
+/// What a session shares with the background tasks started for it
+/// (subscriptions, announces), so that they end with the session.
+#[cfg(feature = "with_moq_draft18")]
+struct SessionShared {
+    ended: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl SessionShared {
+    fn new() -> Arc<Self> {
+        Arc::new(SessionShared { ended: tokio::sync::watch::Sender::new(false) })
+    }
+
+    /// Tells the session's tasks to stop.
+    fn end(&self) {
+        self.ended.send_replace(true);
+    }
+
+    fn has_ended(&self) -> bool {
+        *self.ended.borrow()
+    }
+
+    /// Completes when the session has ended.
+    async fn wait_ended(&self) {
+        let mut ended = self.ended.subscribe();
+        let _ = ended.wait_for(|ended| *ended).await;
+    }
+}
+
+/// Ends everything tied to the client's current session: stops its tasks,
+/// closes the connection to the relay and forgets its handles. Never waits:
+/// the close is sent by a background task.
+fn clear_session(inner: &mut ClientInner) {
+    // Draft 18 with a live transport: the close below ends the session task,
+    // after the close has been sent on the streams that task still owns.
+    // Aborting it first would reset the control stream ahead of the close.
+    #[cfg(feature = "with_moq_draft18")]
+    let abort_session_task = inner.datagram_session.is_none();
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let abort_session_task = true;
+    if let Some(task) = inner.session_task.take() {
+        if abort_session_task {
+            task.abort();
+        }
+    }
+    // The announce listener belongs to the session's subscriber
+    if let Some(task) = inner.announce_task.take() {
+        task.abort();
+    }
+    inner.session = None;
+    inner.publisher = None;
+    inner.subscriber = None;
+    inner.announced_namespaces.clear();
+    inner.connected = false;
+    inner.url = None;
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        inner.namespace_status.clear();
+        if let Some(shared) = inner.session_shared.take() {
+            shared.end();
+        }
+        if let Some(transport) = inner.datagram_session.take() {
+            // Aborting the session task alone leaves the connection to whoever
+            // still holds a clone of it. close() spawns the task that sends
+            // the WebTransport close, so it needs the runtime's context.
+            let _runtime = RUNTIME.enter();
+            transport.close(0, b"disconnect");
+        }
+    }
 }
 
 /// None while the relay's answer is pending or after it accepted the
@@ -214,20 +288,10 @@ fn report_session_end(
             if inner.session_generation != generation || !inner.connected {
                 return;
             }
-            inner.connected = false;
             let url = inner.url.take();
             // The callback can read why the session ended with moq_last_error()
             set_last_error(redact_url_path(reason, url.as_deref()));
-            inner.publisher = None;
-            inner.subscriber = None;
-            inner.announced_namespaces.clear();
-            #[cfg(feature = "with_moq_draft18")]
-            {
-                inner.namespace_status.clear();
-                inner.datagram_session = None;
-            }
-            // This is the run task's own handle; dropping it only detaches.
-            inner.session_task = None;
+            clear_session(&mut inner);
             (inner.connection_callback, inner.connection_user_data)
         };
         invoke_connection_callback(callback, user_data, state);
@@ -330,6 +394,8 @@ struct PublisherInner {
     datagram_session: Option<web_transport_quinn::Session>,
     #[cfg(feature = "with_moq_draft18")]
     namespace_status: NamespaceStatus,
+    #[cfg(feature = "with_moq_draft18")]
+    session: Arc<SessionShared>,
 }
 
 #[repr(C)]
@@ -677,6 +743,8 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 announce_task: None,
                 #[cfg(feature = "with_moq_draft18")]
                 datagram_session: None,
+                #[cfg(feature = "with_moq_draft18")]
+                session_shared: None,
                 session_generation: 0,
             })),
             callback_gate: Arc::new(CallbackGate::default()),
@@ -711,22 +779,7 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
                 let mut inner = client_box.inner.lock().unwrap_or_else(|p| p.into_inner());
                 // Stops a session run task from reporting after destroy
                 inner.session_generation += 1;
-                // Abort session task if running
-                if let Some(task) = inner.session_task.take() {
-                    task.abort();
-                }
-                // Clear all resources
-                inner.announced_namespaces.clear();
-                inner.publisher = None;
-                inner.subscriber = None;
-                inner.session = None;
-                inner.connected = false;
-                inner.url = None;
-                #[cfg(feature = "with_moq_draft18")]
-                {
-                    inner.namespace_status.clear();
-                    inner.datagram_session = None;
-                }
+                clear_session(&mut inner);
             }
             // Wait for a connection callback still running on another thread
             client_box.callback_gate.run(|| ());
@@ -1075,6 +1128,7 @@ unsafe fn moq_connect_impl(
             #[cfg(feature = "with_moq_draft18")]
             {
                 inner.datagram_session = Some(datagram_session.clone());
+                inner.session_shared = Some(SessionShared::new());
             }
             inner.session_generation += 1;
 
@@ -1185,23 +1239,8 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
         // Stops the session run task from also reporting the session's end
         inner.session_generation += 1;
 
-        // Abort session task if running
-        if let Some(task) = inner.session_task.take() {
-            task.abort();
-        }
-
-        // Clear session state
-        inner.session = None;
-        inner.publisher = None;
-        inner.subscriber = None;
-        inner.announced_namespaces.clear();
-        inner.connected = false;
-        inner.url = None;
-        #[cfg(feature = "with_moq_draft18")]
-        {
-            inner.namespace_status.clear();
-            inner.datagram_session = None;
-        }
+        // Stop the session's tasks and close the connection
+        clear_session(&mut inner);
 
         let callback = inner.connection_callback;
         let callback_user_data = inner.connection_user_data;
@@ -1594,6 +1633,8 @@ unsafe fn moq_create_publisher_ex_impl(
 
     #[cfg(feature = "with_moq_draft18")]
     let namespace_status = inner.namespace_status.get(&track_namespace).cloned().unwrap_or_default();
+    #[cfg(feature = "with_moq_draft18")]
+    let session = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
 
     #[cfg(feature = "with_moq_draft18")]
     let datagram_session = match delivery_mode {
@@ -1614,6 +1655,8 @@ unsafe fn moq_create_publisher_ex_impl(
             datagram_session,
             #[cfg(feature = "with_moq_draft18")]
             namespace_status,
+            #[cfg(feature = "with_moq_draft18")]
+            session,
         })),
     };
 
@@ -1727,6 +1770,14 @@ unsafe fn moq_publish_data_impl(
     
     // Get counter value before borrowing mode
     let counter_val = inner.group_id_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // The publisher belongs to a session that was disconnected or has ended.
+    #[cfg(feature = "with_moq_draft18")]
+    if inner.session.has_ended() {
+        let message = "Not connected: the publisher's session has ended";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorNotConnected, message);
+    }
 
     // The relay refused or ended the publisher's namespace (the answer to the
     // announce can arrive after the publisher was created).
@@ -1925,6 +1976,8 @@ unsafe fn moq_subscribe_impl(
 
     #[cfg(feature = "with_moq_draft18")]
     let session_generation = inner.session_generation;
+    #[cfg(feature = "with_moq_draft18")]
+    let session_shared = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
 
     drop(inner);
 
@@ -1935,6 +1988,7 @@ unsafe fn moq_subscribe_impl(
         log::info!("Subscribing to {}/{}", namespace_str, track_name_str);
         return start_subscription(
             client_ref.inner.clone(),
+            session_shared,
             session_generation,
             subscriber_impl,
             track_namespace,
@@ -2529,6 +2583,8 @@ unsafe fn moq_subscribe_catalog_impl(
 
     #[cfg(feature = "with_moq_draft18")]
     let session_generation = inner.session_generation;
+    #[cfg(feature = "with_moq_draft18")]
+    let session_shared = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
 
     drop(inner);
 
@@ -2539,6 +2595,7 @@ unsafe fn moq_subscribe_catalog_impl(
         log::info!("Subscribing to catalog {}/{}", namespace_str, track_name_str);
         return start_subscription(
             client_ref.inner.clone(),
+            session_shared,
             session_generation,
             subscriber_impl,
             track_namespace,
@@ -2795,7 +2852,9 @@ fn announce_in_background(
 
     let name = namespace_str.to_string();
     let log_name = name.clone();
-    RUNTIME.spawn(follow_announce(status, name, async move {
+    // Set by every connect; a client state without one is only built in tests
+    let session = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
+    RUNTIME.spawn(follow_announce(session, status, name, async move {
         let request = match publisher.publish_namespace_start(namespace).await {
             Ok(request) => request,
             Err(e) => return format!("Failed to send the announce: {}", e),
@@ -2814,11 +2873,15 @@ fn announce_in_background(
 /// Runs an announce to its end and records why it ended.
 #[cfg(feature = "with_moq_draft18")]
 async fn follow_announce(
+    session: Arc<SessionShared>,
     status: NamespaceStatus,
     namespace: String,
     announce: impl std::future::Future<Output = String>,
 ) {
-    let reason = announce.await;
+    let reason = tokio::select! {
+        reason = announce => reason,
+        _ = session.wait_ended() => "The session ended".to_string(),
+    };
     log::error!("Namespace {}: {}", namespace, reason);
     *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
 }
@@ -2955,12 +3018,33 @@ fn set_subscription_active(inner: &Mutex<SubscriberInner>, active: bool) {
     }
 }
 
+/// Runs a subscriber's keep-alive work until it finishes or its session ends,
+/// whichever is first, and then marks the subscription inactive. Ending with
+/// the session drops the work, and with it the subscription it holds.
+#[cfg(feature = "with_moq_draft18")]
+async fn run_subscription(
+    session: Arc<SessionShared>,
+    inner: Arc<Mutex<SubscriberInner>>,
+    work: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        _ = work => {}
+        _ = session.wait_ended() => {}
+    }
+    let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
+    inner.active = false;
+    if inner.subscribed {
+        inner.inactive_reason = Some("session ended".to_string());
+    }
+}
+
 /// Creates the subscriber handle and the task that keeps it subscribed for
 /// as long as the handle is subscribed and its session is connected.
 #[cfg(feature = "with_moq_draft18")]
 #[allow(clippy::too_many_arguments)]
 fn start_subscription(
     client: Arc<Mutex<ClientInner>>,
+    session: Arc<SessionShared>,
     session_generation: u64,
     subscriber: MoqTransportSubscriber,
     namespace: TrackNamespace,
@@ -2984,7 +3068,7 @@ fn start_subscription(
     }));
 
     let task_inner = inner.clone();
-    let task = RUNTIME.spawn(async move {
+    let task = RUNTIME.spawn(run_subscription(session, inner.clone(), async move {
         let session_alive = || {
             let client = client.lock().unwrap_or_else(|p| p.into_inner());
             client.connected && client.session_generation == session_generation
@@ -3000,12 +3084,7 @@ fn start_subscription(
             },
         )
         .await;
-        let mut inner = task_inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.active = false;
-        if inner.subscribed {
-            inner.inactive_reason = Some("session ended".to_string());
-        }
-    });
+    }));
     inner.lock().unwrap_or_else(|p| p.into_inner()).subscribe_task = Some(task);
 
     Box::into_raw(Box::new(MoqSubscriber { inner }))
@@ -5056,12 +5135,81 @@ mod tests {
             (result.code, message)
         }
 
+        fn wait_finished(task: &tokio::task::JoinHandle<()>) -> bool {
+            for _ in 0..200 {
+                if task.is_finished() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        #[test]
+        fn test_disconnect_ends_the_sessions_subscriptions_and_announces() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            let session = SessionShared::new();
+            unsafe { (*client).inner.lock().unwrap().session_shared = Some(session.clone()); }
+
+            // An active subscription parked in a wait that only the session's run loop would end.
+            let (subscriber, sub_inner) = idle_subscriber();
+            set_subscription_active(&sub_inner, true);
+            let subscription = RUNTIME.spawn(run_subscription(session.clone(), sub_inner.clone(), std::future::pending()));
+            // An announce still waiting for the relay's answer.
+            let status = NamespaceStatus::default();
+            let announce = RUNTIME.spawn(follow_announce(session, status.clone(), "test/ns".to_string(), std::future::pending()));
+            assert!(unsafe { moq_is_subscribed(subscriber) });
+
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+
+            assert!(wait_finished(&subscription), "subscription task still running after disconnect");
+            assert!(wait_finished(&announce), "announce task still running after disconnect");
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            assert_eq!(last_error_string(), "Subscription not active: session ended");
+            assert_eq!(namespace_problem(&status).as_deref(), Some("The session ended"));
+            unsafe { moq_subscriber_destroy(subscriber); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_publish_after_disconnect_fails() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            unsafe { (*client).inner.lock().unwrap().session_shared = Some(SessionShared::new()); }
+            let publisher = create_publisher(client, "test/ns");
+            assert!(!publisher.is_null());
+            assert_eq!(publish(publisher).0, MoqResultCode::MoqOk);
+            unsafe { moq_disconnect(client); }
+            // Immediately: does not depend on a background task having run.
+            let (code, message) = publish(publisher);
+            assert_eq!(code, MoqResultCode::MoqErrorNotConnected);
+            assert_eq!(message, "Not connected: the publisher's session has ended");
+            unsafe { moq_publisher_destroy(publisher); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_announce_listener_is_cleared_with_the_session() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            let listener = RUNTIME.spawn(std::future::pending::<()>());
+            let abort = listener.abort_handle();
+            unsafe { (*client).inner.lock().unwrap().announce_task = Some(listener); }
+            unsafe { moq_disconnect(client); }
+            assert!(unsafe { (*client).inner.lock().unwrap().announce_task.is_none() });
+            for _ in 0..200 {
+                if abort.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(abort.is_finished(), "announce listener still running after disconnect");
+            unsafe { moq_client_destroy(client); }
+        }
+
         #[test]
         fn test_announce_outcome_is_recorded_without_blocking_the_caller() {
             // The relay never answers: starting to follow the announce returns at once.
             let pending = NamespaceStatus::default();
             let start = std::time::Instant::now();
-            let task = RUNTIME.spawn(follow_announce(pending.clone(), "test/ns".to_string(), std::future::pending()));
+            let task = RUNTIME.spawn(follow_announce(SessionShared::new(), pending.clone(), "test/ns".to_string(), std::future::pending()));
             assert!(start.elapsed() < Duration::from_millis(50));
             std::thread::sleep(Duration::from_millis(100));
             assert_eq!(namespace_problem(&pending), None, "no answer is not a refusal");
@@ -5069,7 +5217,7 @@ mod tests {
 
             // The relay refuses: the reason is recorded.
             let refused = NamespaceStatus::default();
-            RUNTIME.block_on(follow_announce(refused.clone(), "test/ns".to_string(), async { REFUSAL.to_string() }));
+            RUNTIME.block_on(follow_announce(SessionShared::new(), refused.clone(), "test/ns".to_string(), async { REFUSAL.to_string() }));
             assert_eq!(namespace_problem(&refused).as_deref(), Some(REFUSAL));
         }
 
