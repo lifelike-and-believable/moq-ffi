@@ -413,6 +413,13 @@ impl UrlSecrets {
         }
         parts.push(url.username().to_string());
         parts.extend(url.password().map(str::to_string));
+        // A relay may echo a part decoded: add the percent-decoded form, and
+        // for the query also with '+' read as a space.
+        let decoded: Vec<String> = parts
+            .iter()
+            .flat_map(|part| [percent_decode(part, false), percent_decode(part, true)])
+            .collect();
+        parts.extend(decoded);
         parts.retain(|part| part.len() >= Self::MIN_LEN);
         // Longest first, so a part is not left half-replaced by one it contains
         parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
@@ -429,6 +436,34 @@ impl UrlSecrets {
         }
         text
     }
+}
+
+/// Percent-decodes `text` ("%2F" becomes "/"); with `plus_is_space`, '+'
+/// becomes a space as in a query string. Malformed escapes are kept as they
+/// are, and bytes that are not UTF-8 are replaced.
+fn percent_decode(text: &str, plus_is_space: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push(high * 16 + low);
+                        i += 3;
+                        continue;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b'+' if plus_is_space => out.push(b' '),
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Reports a session's end from an async task. The callback runs on a
@@ -5055,6 +5090,12 @@ mod tests {
             assert_eq!(secrets.redact("bad path /v1/TOKEN-abc123"), "bad path /<redacted>");
             assert_eq!(secrets.redact("query key=QUERYSECRET&x=1 refused"), "query <redacted> refused");
             assert_eq!(secrets.redact("value QUERYSECRET"), "value <redacted>");
+            // A relay may echo a value decoded: both forms are removed.
+            let encoded = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/seg%2Bment?key=abc%2Fdef%3D%3D&t=a+b+c+d").unwrap());
+            assert_eq!(encoded.redact("bad token abc/def== here"), "bad token <redacted> here");
+            assert_eq!(encoded.redact("bad token abc%2Fdef%3D%3D here"), "bad token <redacted> here");
+            assert_eq!(encoded.redact("path seg+ment"), "path <redacted>");
+            assert_eq!(encoded.redact("value a b c d"), "value <redacted>");
             // A query key is an ordinary word, not a secret.
             let keyed = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/?token=QUERYSECRET").unwrap());
             assert_eq!(keyed.redact("malformed auth token QUERYSECRET"), "malformed auth token <redacted>");
