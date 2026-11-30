@@ -176,6 +176,9 @@ struct SubscriberInner {
     track: Option<serve::TrackReader>,
     // Handle to data reading task
     reader_task: Option<tokio::task::JoinHandle<()>>,
+    // Handle to the task holding the session's subscription; aborting it
+    // drops the subscription, which sends UNSUBSCRIBE
+    subscribe_task: Option<tokio::task::JoinHandle<()>>,
     // Whether currently subscribed (false after unsubscribe)
     subscribed: bool,
 }
@@ -1593,7 +1596,7 @@ unsafe fn moq_subscribe_impl(
     
     // Spawn task to send subscribe request to relay (async, non-blocking)
     // This follows the moq-sub pattern where subscribe is spawned as a task
-    RUNTIME.spawn(async move {
+    let subscribe_task = RUNTIME.spawn(async move {
         if let Err(err) = subscriber_for_task.subscribe(track_writer).await {
             log::warn!("Failed to subscribe to track {}: {}", track_name_for_task, err);
         }
@@ -1621,6 +1624,7 @@ unsafe fn moq_subscribe_impl(
         user_data: user_data as usize,
         track: Some(track_reader.clone()),
         reader_task: None,
+        subscribe_task: Some(subscribe_task),
         subscribed: true,
     }));
 
@@ -1761,6 +1765,10 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
             if let Some(task) = inner.reader_task.take() {
                 task.abort();
             }
+            // Ends the session's subscription, which sends UNSUBSCRIBE
+            if let Some(task) = inner.subscribe_task.take() {
+                task.abort();
+            }
             // A reader task already waiting on this lock must not call back
             // into user_data once destroy has returned.
             inner.data_callback = None;
@@ -1776,8 +1784,8 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
 ///
 /// This function stops receiving data from the track by:
 /// 1. Aborting the reader task (stops processing incoming data)
-/// 2. Dropping the track reader (signals to the relay)
-/// 3. Marking the subscriber as unsubscribed
+/// 2. Ending the subscription task, which sends UNSUBSCRIBE to the relay
+/// 3. Dropping the track reader and marking the subscriber as unsubscribed
 ///
 /// After calling this function:
 /// - No more data callbacks will be invoked
@@ -1832,11 +1840,16 @@ pub unsafe extern "C" fn moq_unsubscribe(subscriber: *mut MoqSubscriber) -> MoqR
             log::debug!("Aborted reader task for {:?}/{}", inner.namespace, inner.track_name);
         }
 
+        // Ends the session's subscription, which sends UNSUBSCRIBE
+        if let Some(task) = inner.subscribe_task.take() {
+            task.abort();
+        }
+
         // A reader task already waiting on this lock must not deliver more data.
         inner.data_callback = None;
         inner.catalog_callback = None;
 
-        // Drop the track reader to signal unsubscribe to the relay
+        // Drop the track reader
         inner.track = None;
 
         // Mark as unsubscribed
@@ -2196,7 +2209,7 @@ unsafe fn moq_subscribe_catalog_impl(
     let track_name_for_task = track_name_str.clone();
     
     // Spawn task to send subscribe request to relay
-    RUNTIME.spawn(async move {
+    let subscribe_task = RUNTIME.spawn(async move {
         if let Err(err) = subscriber_for_task.subscribe(track_writer).await {
             log::warn!("Failed to subscribe to catalog track {}: {}", track_name_for_task, err);
         }
@@ -2224,6 +2237,7 @@ unsafe fn moq_subscribe_catalog_impl(
         user_data: user_data as usize,
         track: Some(track_reader.clone()),
         reader_task: None,
+        subscribe_task: Some(subscribe_task),
         subscribed: true,
     }));
 
@@ -3819,10 +3833,61 @@ mod tests {
                 user_data: counter as *const AtomicUsize as usize,
                 track: None,
                 reader_task: None,
+                subscribe_task: None,
                 subscribed: true,
             }));
             let subscriber = Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() }));
             (subscriber, inner)
+        }
+
+        /// Stands in for the session's `Subscribe` handle, whose drop sends UNSUBSCRIBE.
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// Installs a never-ending subscribe task and returns the flag set when it is dropped.
+        fn install_subscribe_task(inner: &Arc<Mutex<SubscriberInner>>) -> Arc<std::sync::atomic::AtomicBool> {
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let guard = DropFlag(dropped.clone());
+            let task = RUNTIME.spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            inner.lock().unwrap().subscribe_task = Some(task);
+            dropped
+        }
+
+        fn wait_for(flag: &std::sync::atomic::AtomicBool) -> bool {
+            for _ in 0..100 {
+                if flag.load(Ordering::SeqCst) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        }
+
+        #[test]
+        fn test_unsubscribe_ends_subscribe_task() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            let dropped = install_subscribe_task(&reader_view);
+            let result = unsafe { moq_unsubscribe(subscriber) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            assert!(wait_for(&dropped), "subscribe task (and its UNSUBSCRIBE) still alive after unsubscribe");
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_destroy_ends_subscribe_task() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            let dropped = install_subscribe_task(&reader_view);
+            unsafe { moq_subscriber_destroy(subscriber); }
+            assert!(wait_for(&dropped), "subscribe task (and its UNSUBSCRIBE) still alive after destroy");
         }
 
         const CATALOG_JSON: &[u8] = br#"{"version":1,"streamingFormat":1,"streamingFormatVersion":"0.2","supportsDeltaUpdates":false,"commonTrackFields":{},"tracks":[]}"#;

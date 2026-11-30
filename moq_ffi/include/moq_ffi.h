@@ -351,11 +351,12 @@ MOQ_API void moq_subscriber_destroy(MoqSubscriber* subscriber);
  * 
  * This function stops receiving data from the track by:
  * - Aborting the reader task (stops processing incoming data)
- * - Dropping the track reader (signals to the relay)
+ * - Ending the subscription, which sends UNSUBSCRIBE to the relay
+ *   (moq_subscriber_destroy() does the same)
  * - Marking the subscriber as unsubscribed
  * 
  * After calling this function:
- * - No more data callbacks will be invoked
+ * - No more data callbacks will be invoked, and none is still running
  * - moq_is_subscribed() will return false
  * - The subscriber handle remains valid but inactive
  * - Call moq_subscriber_destroy() to free the handle
