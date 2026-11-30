@@ -164,8 +164,8 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *   moq_init, moq_client_create, moq_announce_namespace,
  *   moq_create_publisher, moq_create_publisher_ex, moq_publisher_destroy,
  *   moq_publish_data, moq_subscribe, moq_subscribe_catalog,
- *   moq_subscribe_announces, moq_is_connected, moq_free_str, moq_version,
- *   moq_last_error.
+ *   moq_subscribe_announces, moq_is_connected, moq_is_subscribed,
+ *   moq_free_str, moq_version, moq_last_error.
  *   They take short internal locks and start background work. Against a
  *   relay that had stopped answering, each returned in about 0.1 ms or less
  *   (the slowest of 60,000 publishes took 1.3 ms).
@@ -174,21 +174,30 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *   lagging subscription cannot take instead of making the caller wait.
  *
  * Calls that can wait for one of your callbacks, and for nothing else:
- *   moq_unsubscribe, moq_subscriber_destroy, moq_is_subscribed
+ *   moq_unsubscribe, moq_subscriber_destroy
  *     wait while that subscriber's data (or catalog) callback is running on
  *     a library thread: at most the duration of one callback invocation.
  *     They do not wait for the relay to acknowledge the unsubscribe.
  *   moq_disconnect, moq_client_destroy
  *     wait while a connection callback of that client is running on another
  *     thread: at most the duration of one callback invocation. They do not
- *     wait for the connection to close. moq_disconnect also invokes the
- *     connection callback (MOQ_STATE_DISCONNECTED) on the calling thread.
+ *     wait for the connection to close: the close is sent in the background.
+ *     moq_disconnect also invokes the connection callback
+ *     (MOQ_STATE_DISCONNECTED) on the calling thread.
  *   Keep callbacks short (hand the work to your own thread or queue) and
  *   these calls are safe on a frame thread too.
+ *   Exception: when one of these is called from inside any library callback
+ *   it does not wait (two callbacks waiting for each other would never
+ *   finish). The callback it concerns is still never invoked again, but an
+ *   invocation already running on another thread may still be finishing
+ *   when the call returns; do not free what that callback uses until it is
+ *   known to have returned, or make the call from your own thread instead.
  *
  * The one call that waits for the network:
  *   moq_connect blocks until the session is established or has failed, at
- *     most 30 seconds. Call it from a background thread.
+ *     most 30 seconds. Call it from a background thread. Before reporting
+ *     MOQ_STATE_CONNECTED it also waits for a connection callback of the
+ *     same client that is still running on another thread.
  *
  * Callback threads:
  *   Connection callback: MOQ_STATE_CONNECTING, and MOQ_STATE_CONNECTED or
@@ -202,22 +211,22 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *     subscribers' callbacks may.
  *
  * Inside a callback:
- *   - Any non-waiting call above is allowed, on any handle.
- *   - A connection callback may call moq_disconnect on its client. The
- *     callback for a session that ended on its own may also call
- *     moq_connect; while it runs, moq_disconnect and moq_client_destroy
- *     from other threads wait for it (a reconnect inside the callback holds
- *     them for up to 30 seconds).
+ *   - No internal lock is held while a callback runs. Every function may be
+ *     called, on any handle, with these exceptions:
  *   - moq_connect must not be called from a data, catalog or announce
  *     callback, nor from the MOQ_STATE_CONNECTED callback: it returns
- *     MOQ_ERROR_UNSUPPORTED there.
- *   - A data, catalog or announce callback must not call moq_unsubscribe,
- *     moq_subscriber_destroy or moq_is_subscribed on the subscriber it is
- *     being called for (that deadlocks).
- *   - No callback may destroy the client it is being called for.
- *   - After moq_unsubscribe or moq_subscriber_destroy has returned, that
- *     subscriber's callback is not running and will not run again. After
- *     moq_disconnect or moq_client_destroy has returned, no connection
+ *     MOQ_ERROR_UNSUPPORTED there. The callback for a session that ended on
+ *     its own may call moq_connect to reconnect; while it runs,
+ *     moq_disconnect and moq_client_destroy from other threads wait for it
+ *     (a reconnect inside the callback holds them for up to 30 seconds).
+ *   - A connection callback must not destroy the client it is being called
+ *     for.
+ *   - A data or catalog callback may unsubscribe or destroy its own
+ *     subscriber or any other, and may call moq_disconnect.
+ *   - After moq_unsubscribe or moq_subscriber_destroy has returned to a
+ *     thread that is not inside a library callback, that subscriber's
+ *     callback is not running and will not run again. After moq_disconnect
+ *     or moq_client_destroy has returned to such a thread, no connection
  *     callback is running, and none will run for the ended session.
  */
 
@@ -534,6 +543,8 @@ MOQ_API void moq_subscriber_destroy(MoqSubscriber* subscriber);
  * 
  * After calling this function:
  * - No more data callbacks will be invoked, and none is still running
+ *   (unless the call was made from inside a library callback; see
+ *   "Threading and blocking")
  * - moq_is_subscribed() will return false
  * - The subscriber handle remains valid but inactive
  * - Call moq_subscriber_destroy() to free the handle

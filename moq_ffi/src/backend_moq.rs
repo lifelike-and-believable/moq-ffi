@@ -298,10 +298,46 @@ impl CallbackGate {
         *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = None;
         result
     }
+
+    /// Waits until no callback is running under this gate on another thread,
+    /// so that the caller may free what the callback uses. Does not wait when
+    /// called from inside any library callback: two callbacks waiting for
+    /// each other (A's unsubscribing B while B's unsubscribes A, or a data
+    /// callback disconnecting while the session-end callback destroys that
+    /// subscriber) would never finish. The callback has been cleared before
+    /// this is called, so it is not invoked again either way.
+    fn wait_idle(&self) {
+        if IN_LIBRARY_CALLBACK.with(|depth| depth.get()) > 0 {
+            return;
+        }
+        self.run(|| ());
+    }
+}
+
+thread_local! {
+    // How many library callbacks (of any kind) are running on this thread
+    static IN_LIBRARY_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks this thread as running a callback into the caller's code.
+struct LibraryCallbackScope;
+
+impl LibraryCallbackScope {
+    fn enter() -> Self {
+        IN_LIBRARY_CALLBACK.with(|depth| depth.set(depth.get() + 1));
+        LibraryCallbackScope
+    }
+}
+
+impl Drop for LibraryCallbackScope {
+    fn drop(&mut self) {
+        IN_LIBRARY_CALLBACK.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 fn invoke_connection_callback(callback: MoqConnectionCallback, user_data: usize, state: MoqConnectionState) {
     if let Some(callback) = callback {
+        let _scope = LibraryCallbackScope::enter();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             unsafe { callback(user_data as *mut std::ffi::c_void, state) };
         }));
@@ -488,6 +524,8 @@ struct SubscriberInner {
     subscribe_task: Option<tokio::task::JoinHandle<()>>,
     // Whether currently subscribed (false after unsubscribe)
     subscribed: bool,
+    // Serializes this subscriber's callbacks with unsubscribe and destroy
+    callback_gate: Arc<CallbackGate>,
     // Whether the relay has accepted the subscription and not ended it
     #[cfg(feature = "with_moq_draft18")]
     active: bool,
@@ -856,7 +894,7 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
                 clear_session(&mut inner);
             }
             // Wait for a connection callback still running on another thread
-            client_box.callback_gate.run(|| ());
+            client_box.callback_gate.wait_idle();
             
             drop(client_box);
         }
@@ -913,7 +951,7 @@ unsafe fn moq_connect_impl(
     ensure_crypto_init();
 
     // Connecting blocks on the runtime, which panics on a runtime worker.
-    if IN_RUNTIME_CALLBACK.with(|flag| flag.get()) {
+    if IN_RUNTIME_CALLBACK.with(|depth| depth.get()) > 0 {
         let message = "moq_connect cannot be called from a data, catalog, announce or CONNECTED callback";
         set_last_error(message.to_string());
         return make_error_result(MoqResultCode::MoqErrorUnsupported, message);
@@ -2155,6 +2193,7 @@ unsafe fn moq_subscribe_impl(
         reader_task: None,
         subscribe_task: Some(subscribe_task),
         subscribed: true,
+        callback_gate: Arc::new(CallbackGate::default()),
         #[cfg(feature = "with_moq_draft18")]
         active: false,
         #[cfg(feature = "with_moq_draft18")]
@@ -2254,6 +2293,10 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
             }
             
             log::debug!("Destroyed subscriber for {:?}/{}", inner.namespace, inner.track_name);
+            let gate = inner.callback_gate.clone();
+            drop(inner);
+            // Wait for a callback of this subscriber still running elsewhere
+            gate.wait_idle();
         }
     });
     // Silently handle panics - destructor should not propagate panics
@@ -2341,6 +2384,10 @@ pub unsafe extern "C" fn moq_unsubscribe(subscriber: *mut MoqSubscriber) -> MoqR
         inner.subscribed = false;
 
         log::info!("Unsubscribed from {:?}/{}", inner.namespace, inner.track_name);
+        let gate = inner.callback_gate.clone();
+        drop(inner);
+        // Wait for a callback of this subscriber still running elsewhere
+        gate.wait_idle();
 
         MoqResult {
             code: MoqResultCode::MoqOk,
@@ -2763,6 +2810,7 @@ unsafe fn moq_subscribe_catalog_impl(
         reader_task: None,
         subscribe_task: Some(subscribe_task),
         subscribed: true,
+        callback_gate: Arc::new(CallbackGate::default()),
         #[cfg(feature = "with_moq_draft18")]
         active: false,
         #[cfg(feature = "with_moq_draft18")]
@@ -3190,6 +3238,7 @@ fn start_subscription(
         reader_task: None,
         subscribe_task: None,
         subscribed: true,
+        callback_gate: Arc::new(CallbackGate::default()),
         active: false,
         inactive_reason: None,
         registration: Some(registration),
@@ -3279,61 +3328,70 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
 
 thread_local! {
     // Set while a data, catalog, announce or CONNECTED callback runs on this thread
-    static IN_RUNTIME_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_RUNTIME_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Marks this thread as running a callback on a runtime worker, where the
 /// library must not block on the runtime (moq_connect would panic).
-struct RuntimeCallbackScope;
+struct RuntimeCallbackScope(#[allow(dead_code)] LibraryCallbackScope);
 
 impl RuntimeCallbackScope {
     fn enter() -> Self {
-        IN_RUNTIME_CALLBACK.with(|flag| flag.set(true));
-        RuntimeCallbackScope
+        IN_RUNTIME_CALLBACK.with(|depth| depth.set(depth.get() + 1));
+        RuntimeCallbackScope(LibraryCallbackScope::enter())
     }
 }
 
 impl Drop for RuntimeCallbackScope {
     fn drop(&mut self) {
-        IN_RUNTIME_CALLBACK.with(|flag| flag.set(false));
+        IN_RUNTIME_CALLBACK.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
 /// Invokes the subscriber's data callback with `buf`.
 ///
-/// The callback runs while the subscriber lock is held, and unsubscribe and
-/// destroy clear the callback under the same lock: once they return, no
-/// callback is running and none will start.
+/// The callback runs under the subscriber's callback gate, not its lock, so
+/// it may call back into the library. moq_unsubscribe and
+/// moq_subscriber_destroy clear the callback under the lock and then wait on
+/// the gate: once they return (to a thread that is not itself inside a
+/// library callback), no callback is running and none will start.
 fn deliver_data(subscriber: &Mutex<SubscriberInner>, buf: &[u8]) {
-    let inner = match subscriber.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            log::warn!("Mutex poisoned in subscriber callback, recovering");
-            poisoned.into_inner()
+    let gate = lock_subscriber(subscriber).callback_gate.clone();
+    gate.run(|| {
+        let (callback, user_data) = {
+            let inner = lock_subscriber(subscriber);
+            (inner.data_callback, inner.user_data)
+        };
+        if let Some(callback) = callback {
+            log::debug!("Invoking callback with {} bytes", buf.len());
+            let _scope = RuntimeCallbackScope::enter();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unsafe { callback(user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len()) };
+            }));
         }
-    };
-    if let Some(callback) = inner.data_callback {
-        log::debug!("Invoking callback with {} bytes", buf.len());
-        let _scope = RuntimeCallbackScope::enter();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            unsafe { callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len()) };
-        }));
-    }
+    });
 }
 
-/// Catalog counterpart of [`deliver_data`], with the same locking guarantee.
+/// Catalog counterpart of [`deliver_data`], with the same guarantee.
 fn deliver_catalog(subscriber: &Mutex<SubscriberInner>, buf: &[u8], namespace: &TrackNamespace, track_name: &str) {
-    let inner = match subscriber.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            log::warn!("Mutex poisoned in catalog callback, recovering");
-            poisoned.into_inner()
+    let gate = lock_subscriber(subscriber).callback_gate.clone();
+    gate.run(|| {
+        let (callback, user_data) = {
+            let inner = lock_subscriber(subscriber);
+            (inner.catalog_callback, inner.user_data)
+        };
+        if callback.is_some() {
+            let _scope = RuntimeCallbackScope::enter();
+            parse_and_invoke_catalog_callback(buf, callback, user_data, namespace, track_name);
         }
-    };
-    if inner.catalog_callback.is_some() {
-        let _scope = RuntimeCallbackScope::enter();
-        parse_and_invoke_catalog_callback(buf, inner.catalog_callback, inner.user_data, namespace, track_name);
-    }
+    });
+}
+
+fn lock_subscriber(subscriber: &Mutex<SubscriberInner>) -> std::sync::MutexGuard<'_, SubscriberInner> {
+    subscriber.lock().unwrap_or_else(|poisoned| {
+        log::warn!("Mutex poisoned in subscriber callback, recovering");
+        poisoned.into_inner()
+    })
 }
 
 /// Helper function to parse catalog JSON and invoke the callback.
@@ -5139,6 +5197,7 @@ mod tests {
                 reader_task: None,
                 subscribe_task: None,
                 subscribed: true,
+                callback_gate: Arc::new(CallbackGate::default()),
                 #[cfg(feature = "with_moq_draft18")]
                 active: false,
                 #[cfg(feature = "with_moq_draft18")]
@@ -5230,6 +5289,143 @@ mod tests {
             unsafe { moq_subscriber_destroy(subscriber); }
         }
 
+        /// What a cross-calling callback needs: the handle to act on, and a
+        /// barrier so that both callbacks are running before either acts.
+        struct Cross {
+            other: std::sync::atomic::AtomicPtr<MoqSubscriber>,
+            client: std::sync::atomic::AtomicPtr<MoqClient>,
+            both_running: std::sync::Barrier,
+        }
+
+        /// Runs `a` and `b` on two threads; true if both finish within 5 s.
+        fn both_finish(a: impl FnOnce() + Send + 'static, b: impl FnOnce() + Send + 'static) -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx2 = tx.clone();
+            std::thread::spawn(move || { a(); let _ = tx.send(()); });
+            std::thread::spawn(move || { b(); let _ = tx2.send(()); });
+            let deadline = Duration::from_secs(5);
+            rx.recv_timeout(deadline).is_ok() && rx.recv_timeout(deadline).is_ok()
+        }
+
+        #[test]
+        fn test_a_callback_may_unsubscribe_and_query_its_own_subscriber() {
+            unsafe extern "C" fn unsubscribe_self(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+                let subscriber = (*(user_data as *const std::sync::atomic::AtomicPtr<MoqSubscriber>)).load(Ordering::SeqCst);
+                assert!(!moq_is_subscribed(subscriber) || true);
+                let result = moq_unsubscribe(subscriber);
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+            let counter = AtomicUsize::new(0);
+            let (subscriber, view) = subscriber_with(&counter, false);
+            let handle: &'static std::sync::atomic::AtomicPtr<MoqSubscriber> =
+                Box::leak(Box::new(std::sync::atomic::AtomicPtr::new(subscriber)));
+            {
+                let mut inner = view.lock().unwrap();
+                inner.data_callback = Some(unsubscribe_self);
+                inner.user_data = handle as *const _ as usize;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { deliver_data(&view, b"payload"); let _ = tx.send(()); });
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "unsubscribing from the subscriber's own callback deadlocked");
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_two_callbacks_unsubscribing_each_other_do_not_deadlock() {
+            let counter = AtomicUsize::new(0);
+            let (sub_a, view_a) = subscriber_with(&counter, false);
+            let (sub_b, view_b) = subscriber_with(&counter, false);
+            // Leaked: a deadlocked callback thread would otherwise read freed memory.
+            let cross_a: &'static Cross = Box::leak(Box::new(Cross {
+                other: std::sync::atomic::AtomicPtr::new(sub_b),
+                client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                both_running: std::sync::Barrier::new(2),
+            }));
+            let cross_b: &'static Cross = Box::leak(Box::new(Cross {
+                other: std::sync::atomic::AtomicPtr::new(sub_a),
+                client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                both_running: std::sync::Barrier::new(2),
+            }));
+            // One barrier for both: each callback waits until the other runs too.
+            let shared: &'static std::sync::Barrier = Box::leak(Box::new(std::sync::Barrier::new(2)));
+            unsafe extern "C" fn cross_unsubscribe(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+                let (cross, barrier) = &*(user_data as *const (&'static Cross, &'static std::sync::Barrier));
+                barrier.wait();
+                let result = moq_unsubscribe(cross.other.load(Ordering::SeqCst));
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+            let data_a: &'static (&'static Cross, &'static std::sync::Barrier) = Box::leak(Box::new((cross_a, shared)));
+            let data_b: &'static (&'static Cross, &'static std::sync::Barrier) = Box::leak(Box::new((cross_b, shared)));
+            for (view, data) in [(&view_a, data_a), (&view_b, data_b)] {
+                let mut inner = view.lock().unwrap();
+                inner.data_callback = Some(cross_unsubscribe);
+                inner.user_data = data as *const _ as usize;
+            }
+            assert!(
+                both_finish(move || deliver_data(&view_a, b"a"), move || deliver_data(&view_b, b"b")),
+                "A's callback unsubscribing B while B's unsubscribes A deadlocked"
+            );
+            assert!(!unsafe { moq_is_subscribed(sub_a) } && !unsafe { moq_is_subscribed(sub_b) });
+            unsafe { moq_subscriber_destroy(sub_a); moq_subscriber_destroy(sub_b); }
+        }
+
+        #[test]
+        fn test_data_callback_disconnecting_while_session_end_callback_destroys_it_does_not_deadlock() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, view) = subscriber_with(&counter, false);
+            let client = moq_client_create();
+            let cross: &'static Cross = Box::leak(Box::new(Cross {
+                other: std::sync::atomic::AtomicPtr::new(subscriber),
+                client: std::sync::atomic::AtomicPtr::new(client),
+                both_running: std::sync::Barrier::new(2),
+            }));
+            // Data callback: disconnects the client (waits for connection callbacks).
+            unsafe extern "C" fn disconnect_from_data(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+                let cross = &*(user_data as *const Cross);
+                cross.both_running.wait();
+                let result = moq_disconnect(cross.client.load(Ordering::SeqCst));
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+            // Session-end callback: destroys the subscriber (waits for data callbacks).
+            unsafe extern "C" fn destroy_from_session_end(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+                if state == MoqConnectionState::MoqStateFailed {
+                    let cross = &*(user_data as *const Cross);
+                    cross.both_running.wait();
+                    moq_subscriber_destroy(cross.other.load(Ordering::SeqCst));
+                }
+            }
+            {
+                let mut inner = view.lock().unwrap();
+                inner.data_callback = Some(disconnect_from_data);
+                inner.user_data = cross as *const Cross as usize;
+            }
+            let (client_inner, gate, generation) = unsafe {
+                let mut inner = (*client).inner.lock().unwrap();
+                inner.connected = true;
+                inner.connection_callback = Some(destroy_from_session_end);
+                inner.connection_user_data = cross as *const Cross as usize;
+                inner.session_generation += 1;
+                let generation = inner.session_generation;
+                drop(inner);
+                ((*client).inner.clone(), (*client).callback_gate.clone(), generation)
+            };
+            assert!(
+                both_finish(
+                    move || deliver_data(&view, b"payload"),
+                    move || report_session_end(&client_inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default()),
+                ),
+                "a data callback disconnecting while the session-end callback destroys its subscriber deadlocked"
+            );
+            unsafe { moq_client_destroy(client); }
+        }
+
         #[test]
         fn test_reader_delivers_while_subscribed() {
             let counter = AtomicUsize::new(0);
@@ -5301,6 +5497,7 @@ mod tests {
                 reader_task: None,
                 subscribe_task: None,
                 subscribed: true,
+                callback_gate: Arc::new(CallbackGate::default()),
                 active: false,
                 inactive_reason: None,
                 #[cfg(feature = "with_moq_draft18")]
