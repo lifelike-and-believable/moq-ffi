@@ -436,10 +436,14 @@ void test_binary_data_transfer() {
 int main() {
     TEST_INIT();
 
+    if (!test_relay_configured("test_pubsub_integration")) {
+        return 0;
+    }
+
     cout << "======================================" << endl;
     cout << "   MoQ FFI Pub/Sub Integration Tests" << endl;
     cout << "======================================" << endl;
-    cout << "Relay: " << CLOUDFLARE_RELAY_URL << endl;
+    cout << "Relay: " << test_relay_display() << endl;
 
     test_basic_pubsub_text_data();
     test_binary_data_transfer();

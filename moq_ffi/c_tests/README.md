@@ -46,7 +46,7 @@ These tests demonstrate complete workflows and serve as usage examples:
 1. **Build the MoQ FFI library first:**
    ```bash
    cd ../  # Go to moq_ffi directory
-   cargo build --release --features with_moq_draft07
+   cargo build --release --features with_moq_draft18
    ```
 
 2. **Install CMake** (version 3.15 or later)
@@ -131,8 +131,12 @@ Some connection tests will attempt to connect to the Cloudflare relay but will p
 
 ### Integration Tests (Network Required)
 
-Integration tests require access to the Cloudflare MoQ relay:
-- **Relay URL:** `https://relay.cloudflare.mediaoverquic.com`
+Integration tests run against the relay named by environment variables
+(see `moq_ffi/tests/README.md` for how to set them without echoing the token):
+- `MOQ_FFI_TEST_RELAY_URL`: relay address only, e.g. `https://draft-18.cloudflare.mediaoverquic.com` (needs a `with_moq_draft18` build)
+- `MOQ_FFI_TEST_RELAY_TOKEN` (optional): relay connection token, appended as the URL path
+- With `MOQ_FFI_TEST_RELAY_URL` unset each integration test prints `skipped: MOQ_FFI_TEST_RELAY_URL not set` and passes; the connection unit tests then try the address above without a token and pass either way
+- The tests print the relay as scheme, host and port only, never the token
 - These tests demonstrate real-world usage patterns
 - They verify end-to-end functionality
 - Tests are designed to be robust to relay unavailability
@@ -238,7 +242,7 @@ valgrind --leak-check=full --show-leak-kinds=all ./test_initialization
 # Rebuild with ASAN
 cd ..
 cargo clean
-RUSTFLAGS="-Z sanitizer=address" cargo build --release --features with_moq_draft07 -Z build-std --target x86_64-unknown-linux-gnu
+RUSTFLAGS="-Z sanitizer=address" cargo build --release --features with_moq_draft18 -Z build-std --target x86_64-unknown-linux-gnu
 
 cd c_tests/build
 cmake .. -DCMAKE_C_FLAGS="-fsanitize=address" -DCMAKE_CXX_FLAGS="-fsanitize=address"
@@ -285,14 +289,14 @@ The test suite provides comprehensive coverage:
 
 ### Tests fail to build
 
-- Ensure MoQ FFI library is built first: `cargo build --release --features with_moq_draft07`
+- Ensure MoQ FFI library is built first: `cargo build --release --features with_moq_draft18`
 - Check CMake version: `cmake --version` (need 3.15+)
 - Verify library path is correct
 
 ### Integration tests timeout
 
 - Check network connectivity
-- Verify Cloudflare relay is accessible: `curl https://relay.cloudflare.mediaoverquic.com`
+- Verify Cloudflare relay is accessible: `curl https://draft-18.cloudflare.mediaoverquic.com`
 - Tests will gracefully handle unavailability
 
 ### Memory leak warnings

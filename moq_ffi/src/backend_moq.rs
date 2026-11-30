@@ -4,8 +4,9 @@
 // The implementation uses moq-transport types and follows MoQ protocol patterns.
 //
 // Features:
-// - Support for both IETF Draft 7 (CloudFlare production - PRIORITY) and Draft 14 (latest)
-// - WebTransport over QUIC connection support (both drafts)
+// - Support for IETF Draft 7 (with_moq_draft07), Draft 14 (with_moq) and Draft 18
+//   (with_moq_draft18, Cloudflare's hosted relay)
+// - WebTransport over QUIC connection support (all drafts)
 // - Stream and Datagram delivery modes
 // - Full async runtime integration with proper FFI safety
 //
@@ -29,6 +30,9 @@ use once_cell::sync::Lazy;
 #[cfg(all(feature = "with_moq", feature = "with_moq_draft07"))]
 compile_error!("Cannot enable both 'with_moq' and 'with_moq_draft07' features simultaneously. Choose one based on your relay server.");
 
+#[cfg(all(feature = "with_moq_draft18", any(feature = "with_moq", feature = "with_moq_draft07")))]
+compile_error!("Cannot enable 'with_moq_draft18' together with 'with_moq' or 'with_moq_draft07'. Choose one based on your relay server.");
+
 // Import the appropriate moq-transport version based on feature flags
 #[cfg(feature = "with_moq")]
 use moq_transport as moq;
@@ -36,19 +40,28 @@ use moq_transport as moq;
 #[cfg(feature = "with_moq_draft07")]
 use moq_transport_draft07 as moq;
 
+#[cfg(feature = "with_moq_draft18")]
+use moq_transport_draft18 as moq;
+
 // MoQ transport types - handle API differences between drafts
-#[cfg(feature = "with_moq")]
+#[cfg(any(feature = "with_moq", feature = "with_moq_draft18"))]
 use moq::coding::TrackNamespace;
 
 #[cfg(feature = "with_moq_draft07")]
 use moq::coding::Tuple as TrackNamespace;
 
-// Import the appropriate moq-catalog version based on feature flags
-#[cfg(feature = "with_moq")]
-use moq_catalog;
+// Draft 18 brings web-transport-quinn 0.11 through moq-transport's re-export.
+#[cfg(feature = "with_moq_draft18")]
+use moq::session::transport::quinn as web_transport_quinn;
 
+// moq-catalog: with_moq and with_moq_draft18 use the crates.io crate
+// directly (the catalog is JSON carried in objects, independent of the
+// transport draft); draft 07 renames its git copy to the same name.
 #[cfg(feature = "with_moq_draft07")]
 use moq_catalog_draft07 as moq_catalog;
+
+/// moq_connect's error when moq_disconnect ended the attempt.
+const CONNECT_CANCELLED: &str = "Connect cancelled by moq_disconnect";
 
 // Timeout configuration for async operations
 // These timeouts prevent operations from hanging indefinitely
@@ -122,6 +135,10 @@ struct ClientInner {
     connection_user_data: usize, // Store as usize for Send safety
     // Track announced namespaces (for publishing)
     announced_namespaces: HashMap<TrackNamespace, TracksWriter>,
+    // Per announced namespace: why it cannot be published to, once the relay
+    // refused or ended it
+    #[cfg(feature = "with_moq_draft18")]
+    namespace_status: HashMap<TrackNamespace, NamespaceStatus>,
     // Handle to session run task
     session_task: Option<tokio::task::JoinHandle<()>>,
     // Callback for namespace announcements (from other publishers)
@@ -129,11 +146,398 @@ struct ClientInner {
     announce_user_data: usize,
     // Handle to announce listener task
     announce_task: Option<tokio::task::JoinHandle<()>>,
+    // WebTransport session handle, used to size datagrams
+    #[cfg(feature = "with_moq_draft18")]
+    datagram_session: Option<web_transport_quinn::Session>,
+    // State shared with the current session's background tasks
+    #[cfg(feature = "with_moq_draft18")]
+    session_shared: Option<Arc<SessionShared>>,
+    // A moq_connect is in progress on this client
+    connecting: bool,
+    // Ends the connect in progress when set
+    connect_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    // Bumped by every connect attempt, disconnect and destroy, so a session
+    // run task only reports the end of the session it was started for
+    session_generation: u64,
 }
+
+/// What a session shares with the background tasks started for it
+/// (subscriptions, announces), so that they end with the session.
+#[cfg(feature = "with_moq_draft18")]
+struct SessionShared {
+    ended: tokio::sync::watch::Sender<bool>,
+    // Tracks this session has a subscriber handle for. moq-transport allows
+    // one subscription per track and session.
+    subscribed_tracks: Mutex<std::collections::HashSet<(TrackNamespace, String)>>,
+}
+
+/// A subscriber handle's claim on its track; released when dropped.
+#[cfg(feature = "with_moq_draft18")]
+struct TrackRegistration {
+    session: Arc<SessionShared>,
+    track: (TrackNamespace, String),
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl Drop for TrackRegistration {
+    fn drop(&mut self) {
+        let mut tracks = self.session.subscribed_tracks.lock().unwrap_or_else(|p| p.into_inner());
+        tracks.remove(&self.track);
+    }
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl SessionShared {
+    fn new() -> Arc<Self> {
+        Arc::new(SessionShared {
+            ended: tokio::sync::watch::Sender::new(false),
+            subscribed_tracks: Mutex::new(std::collections::HashSet::new()),
+        })
+    }
+
+    /// Claims a track for a new subscriber handle; None if this session
+    /// already has a subscriber for it.
+    fn register_track(self: &Arc<Self>, namespace: &TrackNamespace, track_name: &str) -> Option<TrackRegistration> {
+        let track = (namespace.clone(), track_name.to_string());
+        let mut tracks = self.subscribed_tracks.lock().unwrap_or_else(|p| p.into_inner());
+        if !tracks.insert(track.clone()) {
+            return None;
+        }
+        Some(TrackRegistration { session: self.clone(), track })
+    }
+
+    /// Tells the session's tasks to stop.
+    fn end(&self) {
+        self.ended.send_replace(true);
+    }
+
+    fn has_ended(&self) -> bool {
+        *self.ended.borrow()
+    }
+
+    /// Completes when the session has ended.
+    async fn wait_ended(&self) {
+        let mut ended = self.ended.subscribe();
+        let _ = ended.wait_for(|ended| *ended).await;
+    }
+}
+
+/// Ends everything tied to the client's current session: stops its tasks,
+/// closes the connection to the relay and forgets its handles. Never waits:
+/// the close is sent by a background task.
+fn clear_session(inner: &mut ClientInner) {
+    // Draft 18 with a live transport: the close below ends the session task,
+    // after the close has been sent on the streams that task still owns.
+    // Aborting it first would reset the control stream ahead of the close.
+    #[cfg(feature = "with_moq_draft18")]
+    let abort_session_task = inner.datagram_session.is_none();
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let abort_session_task = true;
+    if let Some(task) = inner.session_task.take() {
+        if abort_session_task {
+            task.abort();
+        }
+    }
+    // A connect still in progress belongs to the generation that just ended:
+    // stop it, and let a new one start at once.
+    if let Some(cancel) = inner.connect_cancel.take() {
+        cancel.send_replace(true);
+    }
+    inner.connecting = false;
+    // The announce listener belongs to the session's subscriber
+    if let Some(task) = inner.announce_task.take() {
+        task.abort();
+    }
+    inner.session = None;
+    inner.publisher = None;
+    inner.subscriber = None;
+    inner.announced_namespaces.clear();
+    inner.connected = false;
+    inner.url = None;
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        inner.namespace_status.clear();
+        if let Some(shared) = inner.session_shared.take() {
+            shared.end();
+        }
+        if let Some(transport) = inner.datagram_session.take() {
+            // Aborting the session task alone leaves the connection to whoever
+            // still holds a clone of it. close() spawns the task that sends
+            // the WebTransport close, so it needs the runtime's context.
+            let _runtime = RUNTIME.enter();
+            transport.close(0, b"disconnect");
+        }
+    }
+}
+
+/// None while the relay's answer is pending or after it accepted the
+/// namespace; the reason once it refused or ended it. Shared with the
+/// namespace's publishers.
+#[cfg(feature = "with_moq_draft18")]
+type NamespaceStatus = Arc<Mutex<Option<String>>>;
 
 #[repr(C)]
 pub struct MoqClient {
     inner: Arc<Mutex<ClientInner>>,
+    callback_gate: Arc<CallbackGate>,
+}
+
+/// Serializes connection-state callbacks that run off the caller's thread
+/// (CONNECTED, session end) with moq_disconnect and moq_client_destroy, so
+/// that neither returns while such a callback is running. Callbacks run
+/// without the client lock held; a callback may call back into the library,
+/// and a re-entrant call on the callback's own thread does not wait.
+#[derive(Default)]
+struct CallbackGate {
+    lock: Mutex<()>,
+    owner: Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl CallbackGate {
+    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        let me = std::thread::current().id();
+        let owned_here = *self.owner.lock().unwrap_or_else(|p| p.into_inner()) == Some(me);
+        if owned_here {
+            return f();
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(me);
+        let result = f();
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        result
+    }
+
+    /// Waits until no callback is running under this gate on another thread,
+    /// so that the caller may free what the callback uses. Does not wait when
+    /// called from inside any library callback: two callbacks waiting for
+    /// each other (A's unsubscribing B while B's unsubscribes A, or a data
+    /// callback disconnecting while the session-end callback destroys that
+    /// subscriber) would never finish. The callback has been cleared before
+    /// this is called, so it is not invoked again either way.
+    fn wait_idle(&self) {
+        self.run_after_idle(|| ());
+    }
+
+    /// Runs `f` once no callback is running under this gate on another
+    /// thread, with the same exception as [`wait_idle`](Self::wait_idle):
+    /// from inside a library callback it runs `f` at once, without the gate.
+    fn run_after_idle<R>(&self, f: impl FnOnce() -> R) -> R {
+        if IN_LIBRARY_CALLBACK.with(|depth| depth.get()) > 0 {
+            return f();
+        }
+        self.run(f)
+    }
+}
+
+thread_local! {
+    // How many library callbacks (of any kind) are running on this thread
+    static IN_LIBRARY_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks this thread as running a callback into the caller's code.
+struct LibraryCallbackScope;
+
+impl LibraryCallbackScope {
+    fn enter() -> Self {
+        IN_LIBRARY_CALLBACK.with(|depth| depth.set(depth.get() + 1));
+        LibraryCallbackScope
+    }
+}
+
+impl Drop for LibraryCallbackScope {
+    fn drop(&mut self) {
+        IN_LIBRARY_CALLBACK.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn invoke_connection_callback(callback: MoqConnectionCallback, user_data: usize, state: MoqConnectionState) {
+    if let Some(callback) = callback {
+        let _scope = LibraryCallbackScope::enter();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unsafe { callback(user_data as *mut std::ffi::c_void, state) };
+        }));
+    }
+}
+
+/// Clears the session-bound client state when the session for `generation`
+/// has ended on its own, then reports `state` through the connection callback.
+/// Does nothing if the caller already disconnected, reconnected or destroyed
+/// the client (the generation moved on).
+fn report_session_end(
+    client: &Mutex<ClientInner>,
+    gate: &CallbackGate,
+    generation: u64,
+    state: MoqConnectionState,
+    reason: &str,
+    secrets: &UrlSecrets,
+) {
+    gate.run(|| {
+        let (callback, user_data) = {
+            let mut inner = client.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.session_generation != generation || !inner.connected {
+                return;
+            }
+            // The callback can read why the session ended with moq_last_error()
+            set_last_error(secrets.redact(reason));
+            clear_session(&mut inner);
+            (inner.connection_callback, inner.connection_user_data)
+        };
+        invoke_connection_callback(callback, user_data, state);
+    });
+}
+
+/// The parts of a session's URL that may be credentials: path, path segments,
+/// query string and values, userinfo. Captured when the session is opened, so
+/// that text about that session can be cleaned whatever the client holds later.
+#[derive(Clone, Default)]
+struct UrlSecrets(Vec<String>);
+
+impl UrlSecrets {
+    /// Shorter parts ("v1") are not credentials, and replacing them would
+    /// garble unrelated text.
+    const MIN_LEN: usize = 4;
+
+    fn from_url(url: &url::Url) -> Self {
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(url.path().trim_matches('/').to_string());
+        parts.extend(url.path().split('/').map(str::to_string));
+        if let Some(query) = url.query() {
+            parts.push(query.to_string());
+            for pair in query.split('&') {
+                parts.push(pair.to_string());
+                // The value only: a key such as "token" is an ordinary word
+                if let Some((_key, value)) = pair.split_once('=') {
+                    parts.push(value.to_string());
+                }
+            }
+        }
+        parts.push(url.username().to_string());
+        parts.extend(url.password().map(str::to_string));
+        // A relay may echo a part decoded: add the percent-decoded form, and
+        // for the query also with '+' read as a space.
+        let decoded: Vec<String> = parts
+            .iter()
+            .flat_map(|part| [percent_decode(part, false), percent_decode(part, true)])
+            .collect();
+        parts.extend(decoded);
+        parts.retain(|part| part.len() >= Self::MIN_LEN);
+        // Longest first, so a part is not left half-replaced by one it contains
+        parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+        parts.dedup();
+        UrlSecrets(parts)
+    }
+
+    /// Removes the secrets from text that came from the relay or the
+    /// transport, in case it echoes them.
+    fn redact(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        for part in &self.0 {
+            text = text.replace(part.as_str(), "<redacted>");
+        }
+        text
+    }
+}
+
+/// Percent-decodes `text` ("%2F" becomes "/"); with `plus_is_space`, '+'
+/// becomes a space as in a query string. Malformed escapes are kept as they
+/// are, and bytes that are not UTF-8 are replaced.
+fn percent_decode(text: &str, plus_is_space: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push(high * 16 + low);
+                        i += 3;
+                        continue;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b'+' if plus_is_space => out.push(b' '),
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Reports a session's end from an async task. The callback runs on a
+/// blocking-pool thread, not a runtime worker: a callback that reconnects
+/// calls moq_connect, which blocks on the runtime and would panic there.
+async fn report_session_end_from_task(
+    client: Arc<Mutex<ClientInner>>,
+    gate: Arc<CallbackGate>,
+    generation: u64,
+    state: MoqConnectionState,
+    reason: String,
+    secrets: UrlSecrets,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        report_session_end(&client, &gate, generation, state, &reason, &secrets);
+    })
+    .await;
+}
+
+/// The text given to the session-end callback. `close` is how the transport
+/// says the connection was closed (the peer's close code and reason, when it
+/// gave one); `run_error` is the error the MoQ session stopped on, which is
+/// often only its symptom (a control stream that ended mid-message).
+fn session_end_reason(run_error: Option<&str>, close: Option<&str>) -> String {
+    match (close, run_error) {
+        (Some(close), Some(error)) if !error.contains(close) => {
+            format!("Session ended: {} ({})", close, error)
+        }
+        (_, Some(error)) => format!("Session ended: {}", error),
+        (Some(close), None) => format!("Session ended: {}", close),
+        (None, None) => "Session ended: closed".to_string(),
+    }
+}
+
+/// Runs the MoQ session and reports its end to the client.
+async fn run_session(
+    session: Session,
+    #[cfg(feature = "with_moq_draft18")] transport: web_transport_quinn::Session,
+    client: Arc<Mutex<ClientInner>>,
+    gate: Arc<CallbackGate>,
+    generation: u64,
+    secrets: UrlSecrets,
+) {
+    let result = session.run().await;
+
+    // How the connection was closed, if it was: the session's own error can
+    // arrive first and name only a stream that ended.
+    #[cfg(feature = "with_moq_draft18")]
+    let close = timeout(Duration::from_millis(500), transport.closed())
+        .await
+        .ok()
+        .map(|e| match e {
+            web_transport_quinn::SessionError::WebTransportError(
+                web_transport_quinn::WebTransportError::Closed(code, reason),
+            ) => describe_session_close(code, &reason),
+            other => other.to_string(),
+        });
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let close: Option<String> = None;
+
+    let (state, reason) = match result {
+        Ok(()) => {
+            log::info!("MoQ session ended");
+            (MoqConnectionState::MoqStateDisconnected, session_end_reason(None, close.as_deref()))
+        }
+        Err(e) => {
+            log::error!("MoQ session error: {}", e);
+            (
+                MoqConnectionState::MoqStateFailed,
+                session_end_reason(Some(&e.to_string()), close.as_deref()),
+            )
+        }
+    };
+    report_session_end_from_task(client, gate, generation, state, reason, secrets).await;
 }
 
 enum PublisherMode {
@@ -146,6 +550,13 @@ struct PublisherInner {
     track_name: String,
     mode: PublisherMode,
     group_id_counter: std::sync::atomic::AtomicU64,
+    // Datagram mode: the session whose limit each payload must fit
+    #[cfg(feature = "with_moq_draft18")]
+    datagram_session: Option<web_transport_quinn::Session>,
+    #[cfg(feature = "with_moq_draft18")]
+    namespace_status: NamespaceStatus,
+    #[cfg(feature = "with_moq_draft18")]
+    session: Arc<SessionShared>,
 }
 
 #[repr(C)]
@@ -157,12 +568,28 @@ struct SubscriberInner {
     namespace: TrackNamespace,
     track_name: String,
     data_callback: MoqDataCallback,
+    // Set only for catalog subscribers (moq_subscribe_catalog)
+    catalog_callback: MoqCatalogCallback,
     user_data: usize, // Store as usize for Send safety
     track: Option<serve::TrackReader>,
     // Handle to data reading task
     reader_task: Option<tokio::task::JoinHandle<()>>,
+    // Handle to the task holding the session's subscription; aborting it
+    // drops the subscription, which sends UNSUBSCRIBE
+    subscribe_task: Option<tokio::task::JoinHandle<()>>,
     // Whether currently subscribed (false after unsubscribe)
     subscribed: bool,
+    // Serializes this subscriber's callbacks with unsubscribe and destroy
+    callback_gate: Arc<CallbackGate>,
+    // Whether the relay has accepted the subscription and not ended it
+    #[cfg(feature = "with_moq_draft18")]
+    active: bool,
+    // Why the subscription is not active: the latest refusal or end
+    #[cfg(feature = "with_moq_draft18")]
+    inactive_reason: Option<String>,
+    // The handle's claim on its track, until unsubscribe or destroy
+    #[cfg(feature = "with_moq_draft18")]
+    registration: Option<TrackRegistration>,
 }
 
 #[repr(C)]
@@ -303,6 +730,119 @@ fn ensure_crypto_init() {
     let _ = *CRYPTO_INIT;
 }
 
+/// Relay URL as it may appear in logs: scheme, host and port only.
+/// Draft 18 relays (e.g. Cloudflare) may carry a connection token in the path.
+#[cfg(feature = "with_moq_draft18")]
+fn url_for_log(url: &url::Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// Parses a slash-separated namespace string.
+///
+/// Draft 18 forbids empty namespace fields and limits their number and size;
+/// the relay would otherwise reject the request after this call returned.
+#[cfg(feature = "with_moq_draft18")]
+fn parse_track_namespace(namespace: &str) -> Result<TrackNamespace, String> {
+    TrackNamespace::try_from(TrackNamespace::from_utf8_path(namespace).fields)
+        .map_err(|e| format!("Invalid namespace '{}': {}", namespace, e))
+}
+
+#[cfg(not(feature = "with_moq_draft18"))]
+fn parse_track_namespace(namespace: &str) -> Result<TrackNamespace, String> {
+    Ok(TrackNamespace::from_utf8_path(namespace))
+}
+
+/// Bytes a MoQ object datagram adds in front of its payload, at most.
+///
+/// Worst case: the largest Track Alias and Object ID (the relay re-encodes
+/// each datagram with its own alias for every subscriber).
+#[cfg(feature = "with_moq_draft18")]
+fn moq_datagram_header_len() -> usize {
+    use moq::coding::Encode;
+    let datagram = moq::data::Datagram {
+        datagram_type: moq::data::DatagramType::ObjectIdPayload,
+        track_alias: u64::MAX,
+        group_id: 0,
+        object_id: Some(u64::MAX),
+        publisher_priority: Some(0),
+        extension_headers: None,
+        status: None,
+        payload: Some(bytes::Bytes::from_static(&[0])),
+    };
+    let mut buf = bytes::BytesMut::new();
+    match datagram.encode(&mut buf) {
+        Ok(()) => buf.len() - 1,
+        // Not reachable for this fixed datagram; refuse nothing on its account.
+        Err(_) => 0,
+    }
+}
+
+/// WebTransport datagram size every QUIC path carries.
+///
+/// The relay forwards each datagram over its own connection to every
+/// subscriber, whose limit the publisher cannot see and which can be smaller
+/// than the publisher's (on a local relay the publisher's grew to 1413 bytes
+/// by path MTU discovery while a 1200-byte datagram still could not reach the
+/// subscriber, and one such datagram ends the track for that subscriber).
+/// QUIC guarantees 1200-byte packets; from those subtract the largest short
+/// header (1 + 20-byte connection ID + 4-byte packet number), the AEAD tag
+/// (16), the DATAGRAM frame type and length (3) and the WebTransport session
+/// ID prefix (at most 8).
+#[cfg(feature = "with_moq_draft18")]
+const PORTABLE_WT_DATAGRAM_SIZE: usize = 1200 - 25 - 16 - 3 - 8;
+
+/// Checks that a payload fits in one datagram. `max_datagram_size` is what the
+/// WebTransport session can carry (None: the peer does not accept datagrams);
+/// the limit is never above what every path can carry.
+#[cfg(feature = "with_moq_draft18")]
+fn check_datagram_payload(payload_len: usize, max_datagram_size: Option<usize>) -> Result<(), String> {
+    let max_datagram_size = max_datagram_size
+        .ok_or_else(|| "Relay connection does not accept datagrams".to_string())?;
+    let limit = max_datagram_size
+        .min(PORTABLE_WT_DATAGRAM_SIZE)
+        .saturating_sub(moq_datagram_header_len());
+    if payload_len > limit {
+        return Err(format!(
+            "Payload of {} bytes exceeds the datagram limit of {} bytes; use stream mode",
+            payload_len, limit
+        ));
+    }
+    Ok(())
+}
+
+/// Largest datagram the WebTransport session can carry now, or None if the
+/// peer does not accept datagrams. Checks quinn first: web-transport-quinn's
+/// own max_datagram_size() panics when datagrams are unsupported.
+#[cfg(feature = "with_moq_draft18")]
+fn session_max_datagram_size(session: &web_transport_quinn::Session) -> Option<usize> {
+    let connection: &web_transport_quinn::quinn::Connection = session;
+    connection.max_datagram_size()?;
+    Some(session.max_datagram_size())
+}
+
+/// Parses a namespace and checks the Full Track Name it forms with `track_name`.
+#[cfg(feature = "with_moq_draft18")]
+fn parse_full_track_name(namespace: &str, track_name: &str) -> Result<TrackNamespace, String> {
+    let track_namespace = parse_track_namespace(namespace)?;
+    moq::coding::validate_full_track_name(&track_namespace, track_name.as_bytes()).map_err(|_| {
+        format!(
+            "Full track name too long: namespace and track name exceed {} bytes",
+            moq::coding::MAX_FULL_TRACK_NAME_LEN
+        )
+    })?;
+    Ok(track_namespace)
+}
+
+#[cfg(not(feature = "with_moq_draft18"))]
+fn parse_full_track_name(namespace: &str, _track_name: &str) -> Result<TrackNamespace, String> {
+    parse_track_namespace(namespace)
+}
+
 /* ───────────────────────────────────────────────
  * Initialization
  * ─────────────────────────────────────────────── */
@@ -361,11 +901,21 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 connection_callback: None,
                 connection_user_data: 0,
                 announced_namespaces: HashMap::new(),
+                #[cfg(feature = "with_moq_draft18")]
+                namespace_status: HashMap::new(),
                 session_task: None,
                 announce_callback: None,
                 announce_user_data: 0,
                 announce_task: None,
+                #[cfg(feature = "with_moq_draft18")]
+                datagram_session: None,
+                #[cfg(feature = "with_moq_draft18")]
+                session_shared: None,
+                connecting: false,
+                connect_cancel: None,
+                session_generation: 0,
             })),
+            callback_gate: Arc::new(CallbackGate::default()),
         };
         Box::into_raw(Box::new(client))
     }).unwrap_or_else(|_| {
@@ -393,18 +943,14 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
             let client_box = Box::from_raw(client);
             
             // Clean up resources properly
-            if let Ok(mut inner) = client_box.inner.lock() {
-                // Abort session task if running
-                if let Some(task) = inner.session_task.take() {
-                    task.abort();
-                }
-                // Clear all resources
-                inner.announced_namespaces.clear();
-                inner.publisher = None;
-                inner.subscriber = None;
-                inner.session = None;
-                inner.connected = false;
+            {
+                let mut inner = client_box.inner.lock().unwrap_or_else(|p| p.into_inner());
+                // Stops a session run task from reporting after destroy
+                inner.session_generation += 1;
+                clear_session(&mut inner);
             }
+            // Wait for a connection callback still running on another thread
+            client_box.callback_gate.wait_idle();
             
             drop(client_box);
         }
@@ -459,6 +1005,13 @@ unsafe fn moq_connect_impl(
 ) -> MoqResult {
     // Ensure crypto provider is initialized before any TLS/QUIC operations
     ensure_crypto_init();
+
+    // Connecting blocks on the runtime, which panics on a runtime worker.
+    if IN_RUNTIME_CALLBACK.with(|depth| depth.get()) > 0 {
+        let message = "moq_connect cannot be called from a data, catalog, announce or CONNECTED callback";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorUnsupported, message);
+    }
     
     if client.is_null() || url.is_null() {
         set_last_error("Client or URL is null".to_string());
@@ -502,35 +1055,34 @@ unsafe fn moq_connect_impl(
     // - Add ALPN negotiation for MoQ protocol identification
     // - Reference: https://github.com/moq-wg/moq-transport
     if !url_str.starts_with("https://") {
+        #[cfg(not(feature = "with_moq_draft18"))]
         set_last_error(format!("Invalid URL scheme: {}", url_str));
+        // The URL may carry a relay token; keep it out of the error text.
+        #[cfg(feature = "with_moq_draft18")]
+        set_last_error("Invalid URL scheme: URL must start with https://".to_string());
         return make_error_result(
             MoqResultCode::MoqErrorInvalidArgument,
             "URL must start with https:// (WebTransport over QUIC)",
         );
     }
 
-    // Store connection callback
-    inner.connection_callback = connection_callback;
-    inner.connection_user_data = user_data as usize;
-    inner.url = Some(url_str.clone());
-
-    // Notify connecting state (with panic protection)
-    if let Some(callback) = connection_callback {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            callback(user_data, MoqConnectionState::MoqStateConnecting);
-        }));
+    // A draft 18 session refuses a connection path it cannot normalize, but
+    // only after the WebTransport handshake; reject it before dialing, and
+    // before the callback or the (possibly token-bearing) URL is stored.
+    #[cfg(feature = "with_moq_draft18")]
+    if let Ok(parsed) = url::Url::parse(&url_str) {
+        if let Err(e) = Session::normalize_connection_path(parsed.path()) {
+            let message = format!("Invalid URL path: {}", e);
+            set_last_error(message.clone());
+            return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &message);
+        }
     }
 
-    // Parse URL
+    // Parse URL (before anything is stored or any callback fires)
     let parsed_url = match url::Url::parse(&url_str) {
         Ok(u) => u,
         Err(e) => {
             set_last_error(format!("Failed to parse URL: {}", e));
-            if let Some(callback) = connection_callback {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    callback(user_data, MoqConnectionState::MoqStateFailed);
-                }));
-            }
             return make_error_result(
                 MoqResultCode::MoqErrorInvalidArgument,
                 "Invalid URL format",
@@ -538,11 +1090,56 @@ unsafe fn moq_connect_impl(
         }
     };
 
-    // CRITICAL: Drop the mutex guard before async operations to prevent deadlock
-    // The async block needs to be able to lock the mutex to update state
+    // One session per client at a time. A second connect would otherwise
+    // replace the callback and URL of the session that is still running.
+    if inner.connected || inner.connecting {
+        let message = "Client is already connected or connecting; call moq_disconnect first";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorInternal, message);
+    }
+    inner.connecting = true;
+    // This attempt's generation: moq_disconnect or moq_client_destroy during
+    // the attempt moves it on, which cancels the attempt.
+    inner.session_generation += 1;
+    let attempt = inner.session_generation;
+
+    // Store connection callback
+    inner.connection_callback = connection_callback;
+    inner.connection_user_data = user_data as usize;
+    inner.url = Some(url_str.clone());
+
+    // CRITICAL: Drop the mutex guard before invoking callbacks or starting
+    // async operations: a callback may call back into the library, and the
+    // async block needs to be able to lock the mutex to update state
     let client_inner = client_ref.inner.clone();
+    // The client may be destroyed by another thread while this call is
+    // blocked: from here on only these clones are used, never `client`.
+    let client_state = client_ref.inner.clone();
+    let callback_gate = client_ref.callback_gate.clone();
+    let callback_gate_for_failure = callback_gate.clone();
+    let cancel = tokio::sync::watch::Sender::new(false);
+    let mut cancelled = cancel.subscribe();
+    inner.connect_cancel = Some(cancel);
     drop(inner); // Explicitly drop the MutexGuard
-    
+
+    // Notify connecting state, unless a moq_disconnect on another thread has
+    // already ended this attempt: its DISCONNECTED must stay the last callback.
+    callback_gate.run(|| {
+        let current = client_state.lock().unwrap_or_else(|p| p.into_inner()).session_generation == attempt;
+        if current {
+            invoke_connection_callback(connection_callback, user_data as usize, MoqConnectionState::MoqStateConnecting);
+        }
+    });
+
+    // What must never appear in text about this session
+    let url_secrets = UrlSecrets::from_url(&parsed_url);
+    let failure_secrets = url_secrets.clone();
+
+    #[cfg(feature = "with_moq_draft18")]
+    let url_for_log = url_for_log(&parsed_url);
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let url_for_log = url_str.clone();
+
     // Establish WebTransport connection over QUIC asynchronously
     // Priority: Draft 07 (CloudFlare production relay)
     // Both Draft 07 and Draft 14 use WebTransport over QUIC
@@ -554,11 +1151,11 @@ unsafe fn moq_connect_impl(
     //    - https:// -> WebTransport (current implementation)
     //    - quic:// -> Raw QUIC (to be implemented)
     // 3. Both should result in a compatible session for moq-transport
-    let url_str_clone = url_str.clone();
+    let url_str_clone = url_for_log.clone();
     
     log::debug!("🔍 [CONNECT] Starting connection to {}", url_str_clone);
     
-    let result = RUNTIME.block_on(async move {
+    let attempt_work = async move {
         log::debug!("🔍 [CONNECT] Inside runtime.block_on, wrapping with timeout");
         // Wrap the entire connection process in a timeout
         match timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), async {
@@ -616,7 +1213,14 @@ unsafe fn moq_connect_impl(
         
         // Set ALPN protocols for WebTransport over HTTP/3
         // This is CRITICAL for protocol negotiation
-        client_crypto.alpn_protocols = vec![web_transport_quinn::ALPN.to_vec()];
+        #[cfg(not(feature = "with_moq_draft18"))]
+        {
+            client_crypto.alpn_protocols = vec![web_transport_quinn::ALPN.to_vec()];
+        }
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            client_crypto.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
+        }
 
         let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
@@ -631,7 +1235,7 @@ unsafe fn moq_connect_impl(
         transport_config.datagram_send_buffer_size(1024 * 1024); // 1MB send buffer
         client_config.transport_config(std::sync::Arc::new(transport_config));
         
-        endpoint.set_default_client_config(client_config);
+        endpoint.set_default_client_config(client_config.clone());
 
         log::debug!("🔍 [CONNECT] Endpoint configured, starting WebTransport connection");
         
@@ -641,26 +1245,58 @@ unsafe fn moq_connect_impl(
         
         #[cfg(feature = "with_moq")]
         log::info!("Connecting via WebTransport over QUIC to {} (Draft 14 - Latest)", url_str_clone);
+
+        #[cfg(feature = "with_moq_draft18")]
+        log::info!("Connecting via WebTransport over QUIC to {} (Draft 18)", url_str_clone);
         
-        use web_transport_quinn::connect as wt_connect;
-        log::debug!("🔍 [CONNECT] Calling wt_connect...");
-        let wt_session_quinn = wt_connect(&endpoint, &parsed_url)
-            .await
-            .map_err(|e| {
-                log::debug!("🔍 [CONNECT] WebTransport connection failed: {}", e);
-                format!("Failed to connect via WebTransport: {}", e)
-            })?;
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let wt_session_quinn = {
+            use web_transport_quinn::connect as wt_connect;
+            log::debug!("🔍 [CONNECT] Calling wt_connect...");
+            wt_connect(&endpoint, &parsed_url)
+                .await
+                .map_err(|e| {
+                    log::debug!("🔍 [CONNECT] WebTransport connection failed: {}", e);
+                    format!("Failed to connect via WebTransport: {}", e)
+                })?
+        };
+
+        // Draft 18 negotiates the MoQT version in the CONNECT request's
+        // WT-Available-Protocols; the URL path (and any relay token in it) is
+        // sent as the :path of that request.
+        #[cfg(feature = "with_moq_draft18")]
+        let wt_session_quinn = {
+            let request = web_transport_quinn::proto::ConnectRequest::new(parsed_url.clone())
+                .with_protocols(moq::setup::SUPPORTED_ALPNS.iter().map(|p| p.to_string()));
+            log::debug!("🔍 [CONNECT] Sending WebTransport CONNECT...");
+            web_transport_quinn::Client::new(endpoint.clone(), client_config)
+                .connect(request)
+                .await
+                .map_err(|e| {
+                    log::debug!("🔍 [CONNECT] WebTransport connection failed: {}", e);
+                    format!("Failed to connect via WebTransport: {}", e)
+                })?
+        };
         
         log::debug!("🔍 [CONNECT] wt_connect succeeded, converting to generic session");
         // Convert to generic web_transport::Session
+        #[cfg(not(feature = "with_moq_draft18"))]
         let wt_session = web_transport::Session::from(wt_session_quinn);
+        #[cfg(feature = "with_moq_draft18")]
+        let datagram_session = wt_session_quinn.clone();
+        #[cfg(feature = "with_moq_draft18")]
+        let wt_session = moq::session::transport::Session::from(wt_session_quinn);
 
         log::info!("WebTransport session established to {}", url_str_clone);
         log::debug!("🔍 [CONNECT] Starting MoQ session handshake");
 
         // Establish MoQ session over the transport
-        let (moq_session, publisher, subscriber) = Session::connect(wt_session)
-            .await
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let connect_result = Session::connect(wt_session).await;
+        #[cfg(feature = "with_moq_draft18")]
+        let connect_result =
+            Session::connect(wt_session, None, moq::session::Transport::WebTransport).await;
+        let (moq_session, publisher, subscriber) = connect_result
             .map_err(|e| {
                 log::debug!("🔍 [CONNECT] MoQ session establishment failed: {}", e);
                 format!("Failed to establish MoQ session: {}", e)
@@ -669,29 +1305,51 @@ unsafe fn moq_connect_impl(
         log::info!("MoQ session established");
         log::debug!("🔍 [CONNECT] MoQ session handshake complete");
 
-        // Store session and publisher/subscriber
-        let mut inner = client_inner.lock()
-            .map_err(|e| format!("Failed to lock client mutex: {}", e))?;
-        inner.publisher = Some(publisher);
-        inner.subscriber = Some(subscriber);
-        inner.connected = true;
-
-        // Notify connection success via callback (with panic protection)
-        if let Some(callback) = inner.connection_callback {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(inner.connection_user_data as *mut std::ffi::c_void, MoqConnectionState::MoqStateConnected);
-            }));
-        }
-
-        // Spawn task to run the session
-        let task = RUNTIME.spawn(async move {
-            if let Err(e) = moq_session.run().await {
-                log::error!("MoQ session error: {}", e);
+        // Holding the gate until CONNECTED has been delivered keeps a session
+        // that ends at once from reporting its end before CONNECTED.
+        callback_gate.run(|| {
+            // Store session and publisher/subscriber
+            let mut inner = client_inner.lock()
+                .map_err(|e| format!("Failed to lock client mutex: {}", e))?;
+            if inner.session_generation != attempt {
+                // The caller disconnected or destroyed the client meanwhile.
+                #[cfg(feature = "with_moq_draft18")]
+                datagram_session.close(0, b"disconnect");
+                return Err(CONNECT_CANCELLED.to_string());
             }
-        });
-        inner.session_task = Some(task);
+            inner.connecting = false;
+            inner.connect_cancel = None;
+            inner.publisher = Some(publisher);
+            inner.subscriber = Some(subscriber);
+            inner.connected = true;
+            #[cfg(feature = "with_moq_draft18")]
+            {
+                inner.datagram_session = Some(datagram_session.clone());
+                inner.session_shared = Some(SessionShared::new());
+            }
 
-        Ok::<(), String>(())
+            // Spawn task to run the session; it reports the session's end
+            let task = RUNTIME.spawn(run_session(
+                moq_session,
+                #[cfg(feature = "with_moq_draft18")]
+                datagram_session,
+                client_inner.clone(),
+                callback_gate.clone(),
+                inner.session_generation,
+                url_secrets.clone(),
+            ));
+            inner.session_task = Some(task);
+
+            let callback = inner.connection_callback;
+            let callback_user_data = inner.connection_user_data;
+            drop(inner);
+
+            // Notify connection success outside the lock, on this (the caller's) thread.
+            // This runs inside block_on, where a nested moq_connect would panic.
+            let _scope = RuntimeCallbackScope::enter();
+            invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateConnected);
+            Ok::<(), String>(())
+        })
         }).await {
             Ok(result) => {
                 log::debug!("🔍 [CONNECT] Timeout wrapper completed with result");
@@ -702,21 +1360,32 @@ unsafe fn moq_connect_impl(
                 Err(format!("Connection timeout after {} seconds", CONNECT_TIMEOUT_SECS))
             }
         }
+    };
+    // moq_disconnect or moq_client_destroy on another thread ends the attempt
+    // at once; whatever it had opened is dropped with it.
+    let result = RUNTIME.block_on(async move {
+        tokio::select! {
+            biased;
+            result = attempt_work => result,
+            _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CONNECT_CANCELLED.to_string()),
+        }
     });
 
     log::debug!("🔍 [CONNECT] block_on completed, processing result");
 
     match result {
         Ok(()) => {
-            log::info!("Connected to {} successfully", url_str);
+            log::info!("Connected to {} successfully", url_for_log);
             make_ok_result()
         }
         Err(e) => {
+            // The transport's or relay's text may echo parts of the URL
+            let e = failure_secrets.redact(&e);
             log::error!("Connection failed: {}", e);
             set_last_error(e.clone());
             
             // Notify connection failure and clean up partial state
-            let inner_result = client_ref.inner.lock();
+            let inner_result = client_state.lock();
             let mut inner = match inner_result {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -724,15 +1393,34 @@ unsafe fn moq_connect_impl(
                     poisoned.into_inner()
                 }
             };
-            inner.connected = false;
-            inner.url = None;
-            inner.connection_callback = None;
-            inner.connection_user_data = 0;
+            // Cancelled by moq_disconnect or moq_client_destroy: the state is
+            // no longer this attempt's, and DISCONNECTED was the last callback.
+            let cancelled = inner.session_generation != attempt;
+            if !cancelled {
+                inner.connecting = false;
+                inner.connect_cancel = None;
+                inner.connected = false;
+                inner.url = None;
+                inner.connection_callback = None;
+                inner.connection_user_data = 0;
+            }
+            drop(inner);
+
+            #[cfg(test)]
+            tests::before_connect_failure_report();
             
-            if let Some(callback) = connection_callback {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    callback(user_data, MoqConnectionState::MoqStateFailed);
-                }));
+            // Under the gate, and only while the attempt is still current: a
+            // moq_disconnect or moq_client_destroy that got in after the lock
+            // above was released either sees this callback running and waits,
+            // or has moved the generation on and nothing is reported.
+            if !cancelled {
+                callback_gate_for_failure.run(|| {
+                    let current =
+                        client_state.lock().unwrap_or_else(|p| p.into_inner()).session_generation == attempt;
+                    if current {
+                        invoke_connection_callback(connection_callback, user_data as usize, MoqConnectionState::MoqStateFailed);
+                    }
+                });
             }
             
             make_error_result(
@@ -774,25 +1462,22 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
             }
         };
 
-        // Abort session task if running
-        if let Some(task) = inner.session_task.take() {
-            task.abort();
-        }
+        // Stops the session run task from also reporting the session's end
+        inner.session_generation += 1;
 
-        // Clear session state
-        inner.session = None;
-        inner.publisher = None;
-        inner.subscriber = None;
-        inner.announced_namespaces.clear();
-        inner.connected = false;
-        inner.url = None;
+        // Stop the session's tasks and close the connection
+        clear_session(&mut inner);
 
-        // Notify disconnected state (with panic protection)
-        if let Some(callback) = inner.connection_callback {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(inner.connection_user_data as *mut std::ffi::c_void, MoqConnectionState::MoqStateDisconnected);
-            }));
-        }
+        let callback = inner.connection_callback;
+        let callback_user_data = inner.connection_user_data;
+        drop(inner);
+
+        // Notify disconnected state outside the lock, after any connection
+        // callback still running on another thread has finished (not waited
+        // for when this call is itself made from a callback)
+        client_ref.callback_gate.run_after_idle(|| {
+            invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateDisconnected);
+        });
 
         log::info!("Disconnected from MoQ server");
         make_ok_result()
@@ -876,6 +1561,7 @@ pub unsafe extern "C" fn moq_announce_namespace(
     })
 }
 
+#[cfg_attr(feature = "with_moq_draft18", allow(unreachable_code, unused_mut))]
 unsafe fn moq_announce_namespace_impl(
     client: *mut MoqClient,
     namespace: *const c_char,
@@ -896,6 +1582,15 @@ unsafe fn moq_announce_namespace_impl(
                 MoqResultCode::MoqErrorInvalidArgument,
                 "Invalid UTF-8 in namespace",
             );
+        }
+    };
+
+    // Parse namespace from string (using slash-separated path)
+    let track_namespace = match parse_track_namespace(&namespace_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e.clone());
+            return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &e);
         }
     };
 
@@ -928,8 +1623,9 @@ unsafe fn moq_announce_namespace_impl(
         }
     };
 
-    // Parse namespace from string (using slash-separated path)
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
+    // A namespace the relay refused or ended may be announced again.
+    #[cfg(feature = "with_moq_draft18")]
+    forget_ended_namespace(&mut inner, &track_namespace);
 
     if inner.announced_namespaces.contains_key(&track_namespace) {
         set_last_error(format!("Namespace already announced: {}", namespace_str));
@@ -951,6 +1647,16 @@ unsafe fn moq_announce_namespace_impl(
         }
     };
 
+    // Draft 18 follows the relay's answer in the background (see
+    // announce_in_background); the rest of this function is the other
+    // drafts' announce, which never learns the answer.
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        announce_in_background(&mut inner, publisher, track_namespace, &namespace_str);
+        log::info!("Announcing namespace: {}", namespace_str);
+        return make_ok_result();
+    }
+
     // Create tracks for this namespace
     let (tracks_writer, _tracks_request, tracks_reader) = serve::Tracks::new(track_namespace.clone()).produce();
 
@@ -958,7 +1664,13 @@ unsafe fn moq_announce_namespace_impl(
     let track_namespace_clone = track_namespace.clone();
     let client_inner = client_ref.inner.clone();
     RUNTIME.spawn(async move {
-        if let Err(e) = publisher.announce(tracks_reader).await {
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let announce_result = publisher.announce(tracks_reader).await;
+        // Draft 18: PUBLISH_NAMESPACE (renamed from ANNOUNCE); serves SUBSCRIBEs
+        // for the namespace until the session ends.
+        #[cfg(feature = "with_moq_draft18")]
+        let announce_result = publisher.publish_namespace(tracks_reader).await;
+        if let Err(e) = announce_result {
             log::error!("Failed to announce namespace: {}", e);
             // Remove from announced namespaces on failure
             if let Ok(mut inner) = client_inner.lock() {
@@ -1068,6 +1780,15 @@ unsafe fn moq_create_publisher_ex_impl(
         }
     };
 
+    // Parse namespace
+    let track_namespace = match parse_full_track_name(&namespace_str, &track_name_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+
     let client_ref = &*client;
     let mut inner = match client_ref.inner.lock() {
         Ok(inner) => inner,
@@ -1082,8 +1803,13 @@ unsafe fn moq_create_publisher_ex_impl(
         return std::ptr::null_mut();
     }
 
-    // Parse namespace
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
+    // The relay refused or ended the namespace: say why instead of creating
+    // a publisher that can only fail.
+    #[cfg(feature = "with_moq_draft18")]
+    if let Some(reason) = inner.namespace_status.get(&track_namespace).and_then(namespace_problem) {
+        set_last_error(reason);
+        return std::ptr::null_mut();
+    }
 
     // Get the tracks writer for this namespace
     let tracks_writer = match inner.announced_namespaces.get_mut(&track_namespace) {
@@ -1117,7 +1843,12 @@ unsafe fn moq_create_publisher_ex_impl(
         }
         MoqDeliveryMode::MoqDeliveryStream => {
             // Use groups() like moq-pub does, not stream()
-            match track.groups() {
+            #[cfg(not(feature = "with_moq_draft18"))]
+            let subgroups_result = track.groups();
+            // Draft 18 crate renamed groups() to subgroups()
+            #[cfg(feature = "with_moq_draft18")]
+            let subgroups_result = track.subgroups();
+            match subgroups_result {
                 Ok(s) => PublisherMode::Subgroups(s),
                 Err(e) => {
                     set_last_error(format!("Failed to create subgroups writer: {}", e));
@@ -1125,6 +1856,17 @@ unsafe fn moq_create_publisher_ex_impl(
                 }
             }
         }
+    };
+
+    #[cfg(feature = "with_moq_draft18")]
+    let namespace_status = inner.namespace_status.get(&track_namespace).cloned().unwrap_or_default();
+    #[cfg(feature = "with_moq_draft18")]
+    let session = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
+
+    #[cfg(feature = "with_moq_draft18")]
+    let datagram_session = match delivery_mode {
+        MoqDeliveryMode::MoqDeliveryDatagram => inner.datagram_session.clone(),
+        MoqDeliveryMode::MoqDeliveryStream => None,
     };
 
     drop(inner);
@@ -1136,6 +1878,12 @@ unsafe fn moq_create_publisher_ex_impl(
             track_name: track_name_str.clone(),
             mode,
             group_id_counter: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "with_moq_draft18")]
+            datagram_session,
+            #[cfg(feature = "with_moq_draft18")]
+            namespace_status,
+            #[cfg(feature = "with_moq_draft18")]
+            session,
         })),
     };
 
@@ -1249,6 +1997,25 @@ unsafe fn moq_publish_data_impl(
     
     // Get counter value before borrowing mode
     let counter_val = inner.group_id_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // The publisher belongs to a session that was disconnected or has ended.
+    #[cfg(feature = "with_moq_draft18")]
+    if inner.session.has_ended() {
+        let message = "Not connected: the publisher's session has ended";
+        set_last_error(message.to_string());
+        return make_error_result(MoqResultCode::MoqErrorNotConnected, message);
+    }
+
+    // The relay refused or ended the publisher's namespace (the answer to the
+    // announce can arrive after the publisher was created).
+    #[cfg(feature = "with_moq_draft18")]
+    if let Some(reason) = namespace_problem(&inner.namespace_status) {
+        set_last_error(reason.clone());
+        return make_error_result(MoqResultCode::MoqErrorConnectionFailed, &reason);
+    }
+
+    #[cfg(feature = "with_moq_draft18")]
+    let datagram_limit = inner.datagram_session.as_ref().and_then(session_max_datagram_size);
     
     // Publish data based on mode
     // Following moq-pub pattern: use subgroups.append() then subgroup.write()
@@ -1270,6 +2037,25 @@ unsafe fn moq_publish_data_impl(
                 priority: 0,
                 status: moq::data::ObjectStatus::Object,
                 payload: data_bytes,
+            };
+
+            // A datagram the connection cannot carry would end the track's
+            // delivery to every subscriber; refuse it instead.
+            #[cfg(feature = "with_moq_draft18")]
+            if let Err(e) = check_datagram_payload(data_len, datagram_limit) {
+                set_last_error(e.clone());
+                return make_error_result(MoqResultCode::MoqErrorInvalidArgument, &e);
+            }
+
+            #[cfg(feature = "with_moq_draft18")]
+            let datagram = serve::Datagram {
+                group_id: 0,
+                object_id: counter_val,
+                priority: 0,
+                status: moq::data::ObjectStatus::NormalObject,
+                end_of_group: false,
+                payload: data_bytes,
+                extension_headers: Default::default(),
             };
             
             datagrams.write(datagram)
@@ -1294,7 +2080,7 @@ unsafe fn moq_publish_data_impl(
                         })
                 }
                 Err(e) => {
-                    Err(format!("Failed to create subgroup: {}", e))
+                    Err(describe_subgroup_error(&e.to_string()))
                 }
             }
         }
@@ -1353,6 +2139,7 @@ pub unsafe extern "C" fn moq_subscribe(
     })
 }
 
+#[cfg_attr(feature = "with_moq_draft18", allow(unreachable_code))]
 unsafe fn moq_subscribe_impl(
     client: *mut MoqClient,
     namespace: *const c_char,
@@ -1381,6 +2168,15 @@ unsafe fn moq_subscribe_impl(
         }
     };
 
+    // Parse namespace
+    let track_namespace = match parse_full_track_name(&namespace_str, &track_name_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+
     let client_ref = &*client;
     let inner_result = client_ref.inner.lock();
     let inner = match inner_result {
@@ -1396,9 +2192,6 @@ unsafe fn moq_subscribe_impl(
         return std::ptr::null_mut();
     }
 
-    // Parse namespace
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
-
     // Get subscriber (we need to clone it to use in async context)
     let subscriber_impl = match inner.subscriber.as_ref() {
         Some(s) => s.clone(),
@@ -1408,7 +2201,30 @@ unsafe fn moq_subscribe_impl(
         }
     };
 
+    #[cfg(feature = "with_moq_draft18")]
+    let session_generation = inner.session_generation;
+    #[cfg(feature = "with_moq_draft18")]
+    let session_shared = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
+
     drop(inner);
+
+    // Draft 18 keeps the subscription alive itself (see keep_subscribed);
+    // the rest of this function is the other drafts' single attempt.
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        log::info!("Subscribing to {}/{}", namespace_str, track_name_str);
+        return start_subscription(
+            client_ref.inner.clone(),
+            session_shared,
+            session_generation,
+            subscriber_impl,
+            track_namespace,
+            track_name_str,
+            data_callback,
+            None,
+            user_data as usize,
+        );
+    }
 
     // Following moq-sub pattern:
     // 1. Create a Tracks for the namespace we want to subscribe to
@@ -1435,14 +2251,18 @@ unsafe fn moq_subscribe_impl(
     
     // Spawn task to send subscribe request to relay (async, non-blocking)
     // This follows the moq-sub pattern where subscribe is spawned as a task
-    RUNTIME.spawn(async move {
+    let subscribe_task = RUNTIME.spawn(async move {
         if let Err(err) = subscriber_for_task.subscribe(track_writer).await {
             log::warn!("Failed to subscribe to track {}: {}", track_name_for_task, err);
         }
     });
 
     // Get the track reader from TracksReader - this will block until the track is available
-    let track_reader = match tracks_reader.subscribe(&track_name_str) {
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let track_reader = tracks_reader.subscribe(&track_name_str);
+    #[cfg(feature = "with_moq_draft18")]
+    let track_reader = tracks_reader.subscribe(track_namespace.clone(), &track_name_str);
+    let track_reader = match track_reader {
         Some(tr) => tr,
         None => {
             set_last_error("Failed to get track reader (no track available)".to_string());
@@ -1455,10 +2275,19 @@ unsafe fn moq_subscribe_impl(
         namespace: track_namespace.clone(),
         track_name: track_name_str.clone(),
         data_callback,
+        catalog_callback: None,
         user_data: user_data as usize,
         track: Some(track_reader.clone()),
         reader_task: None,
+        subscribe_task: Some(subscribe_task),
         subscribed: true,
+        callback_gate: Arc::new(CallbackGate::default()),
+        #[cfg(feature = "with_moq_draft18")]
+        active: false,
+        #[cfg(feature = "with_moq_draft18")]
+        inactive_reason: None,
+        #[cfg(feature = "with_moq_draft18")]
+        registration: None,
     }));
 
     // Clone values for the async task
@@ -1484,100 +2313,8 @@ unsafe fn moq_subscribe_impl(
             }
         };
 
-        log::debug!("Starting track reader for {:?}/{}", track_namespace_log, track_name_log);
-
-        // Get the mode - following moq-sub pattern
-        let mode_result = track.mode().await;
-        match mode_result {
-            Ok(mode) => {
-                use moq::serve::TrackReaderMode;
-                
-                match mode {
-                    TrackReaderMode::Subgroups(mut groups) => {
-                        // Following moq-sub recv_track pattern exactly
-                        log::debug!("Track {:?}/{} using Subgroups mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = groups.next().await {
-                            log::trace!("Received group {} for {:?}/{}", group.group_id, track_namespace_log, track_name_log);
-                            // Following moq-sub recv_group pattern
-                            while let Ok(Some(mut object)) = group.next().await {
-                                log::trace!("Received object {} in group {}", object.object_id, group.group_id);
-                                // Following moq-sub recv_object pattern
-                                let mut buf = Vec::with_capacity(object.size);
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    // Invoke callback with panic protection
-                                    let inner_result = inner_clone.lock();
-                                    let inner = match inner_result {
-                                        Ok(guard) => guard,
-                                        Err(poisoned) => {
-                                            log::warn!("Mutex poisoned in subscriber callback, recovering");
-                                            poisoned.into_inner()
-                                        }
-                                    };
-                                    if let Some(callback) = inner.data_callback {
-                                        log::debug!("Invoking callback with {} bytes", buf.len());
-                                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                            callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len());
-                                        }));
-                                    }
-                                }
-                            }
-                        }
-                        log::debug!("Track {:?}/{} subgroups ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Stream(mut stream) => {
-                        log::debug!("Track {:?}/{} using Stream mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = stream.next().await {
-                            while let Ok(Some(mut object)) = group.next().await {
-                                let mut buf = Vec::new();
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    let inner_result = inner_clone.lock();
-                                    let inner = match inner_result {
-                                        Ok(guard) => guard,
-                                        Err(poisoned) => poisoned.into_inner()
-                                    };
-                                    if let Some(callback) = inner.data_callback {
-                                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                            callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len());
-                                        }));
-                                    }
-                                }
-                            }
-                        }
-                        log::debug!("Track {:?}/{} stream ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Datagrams(mut datagrams) => {
-                        log::debug!("Track {:?}/{} using Datagrams mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(datagram)) = datagrams.read().await {
-                            let buf = datagram.payload.to_vec();
-                            if !buf.is_empty() {
-                                let inner_result = inner_clone.lock();
-                                let inner = match inner_result {
-                                    Ok(guard) => guard,
-                                    Err(poisoned) => poisoned.into_inner()
-                                };
-                                if let Some(callback) = inner.data_callback {
-                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        callback(inner.user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len());
-                                    }));
-                                }
-                            }
-                        }
-                        log::debug!("Track {:?}/{} datagrams ended", track_namespace_log, track_name_log);
-                    }
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to get track mode for {:?}/{}: {}", track_namespace_log, track_name_log, e);
-            }
-        }
+        let label = format!("{:?}/{}", track_namespace_log, track_name_log);
+        read_track(track, &label, |buf| deliver_data(&inner_clone, buf)).await;
     });
 
     // Store reader task (with proper error handling)
@@ -1630,8 +2367,24 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
             if let Some(task) = inner.reader_task.take() {
                 task.abort();
             }
+            // Ends the session's subscription, which sends UNSUBSCRIBE
+            if let Some(task) = inner.subscribe_task.take() {
+                task.abort();
+            }
+            // A reader task already waiting on this lock must not call back
+            // into user_data once destroy has returned.
+            inner.data_callback = None;
+            inner.catalog_callback = None;
+            #[cfg(feature = "with_moq_draft18")]
+            {
+                inner.registration = None;
+            }
             
             log::debug!("Destroyed subscriber for {:?}/{}", inner.namespace, inner.track_name);
+            let gate = inner.callback_gate.clone();
+            drop(inner);
+            // Wait for a callback of this subscriber still running elsewhere
+            gate.wait_idle();
         }
     });
     // Silently handle panics - destructor should not propagate panics
@@ -1641,8 +2394,8 @@ pub unsafe extern "C" fn moq_subscriber_destroy(subscriber: *mut MoqSubscriber) 
 ///
 /// This function stops receiving data from the track by:
 /// 1. Aborting the reader task (stops processing incoming data)
-/// 2. Dropping the track reader (signals to the relay)
-/// 3. Marking the subscriber as unsubscribed
+/// 2. Ending the subscription task, which sends UNSUBSCRIBE to the relay
+/// 3. Dropping the track reader and marking the subscriber as unsubscribed
 ///
 /// After calling this function:
 /// - No more data callbacks will be invoked
@@ -1697,13 +2450,32 @@ pub unsafe extern "C" fn moq_unsubscribe(subscriber: *mut MoqSubscriber) -> MoqR
             log::debug!("Aborted reader task for {:?}/{}", inner.namespace, inner.track_name);
         }
 
-        // Drop the track reader to signal unsubscribe to the relay
+        // Ends the session's subscription, which sends UNSUBSCRIBE
+        if let Some(task) = inner.subscribe_task.take() {
+            task.abort();
+        }
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            inner.active = false;
+            // The track may be subscribed to again from now on
+            inner.registration = None;
+        }
+
+        // A reader task already waiting on this lock must not deliver more data.
+        inner.data_callback = None;
+        inner.catalog_callback = None;
+
+        // Drop the track reader
         inner.track = None;
 
         // Mark as unsubscribed
         inner.subscribed = false;
 
         log::info!("Unsubscribed from {:?}/{}", inner.namespace, inner.track_name);
+        let gate = inner.callback_gate.clone();
+        drop(inner);
+        // Wait for a callback of this subscriber still running elsewhere
+        gate.wait_idle();
 
         MoqResult {
             code: MoqResultCode::MoqOk,
@@ -1748,7 +2520,21 @@ pub unsafe extern "C" fn moq_is_subscribed(subscriber: *const MoqSubscriber) -> 
             }
         };
 
-        inner.subscribed
+        #[cfg(feature = "with_moq_draft18")]
+        {
+            if inner.subscribed && !inner.active {
+                // Why not: retrievable with moq_last_error() after a false result
+                set_last_error(format!(
+                    "Subscription not active: {}",
+                    inner.inactive_reason.as_deref().unwrap_or("waiting for the relay's answer")
+                ));
+            }
+            inner.subscribed && inner.active
+        }
+        #[cfg(not(feature = "with_moq_draft18"))]
+        {
+            inner.subscribed
+        }
     }).unwrap_or(false)
 }
 
@@ -1791,7 +2577,13 @@ pub unsafe extern "C" fn moq_subscribe_announces(
     user_data: *mut std::ffi::c_void,
 ) -> MoqResult {
     std::panic::catch_unwind(|| {
-        moq_subscribe_announces_impl(client, callback, user_data)
+        let result = moq_subscribe_announces_impl(client, callback, user_data);
+        if !client.is_null() {
+            // The callback this call replaced or removed may still be running
+            // on a library thread; it is not invoked again after this.
+            (*client).callback_gate.wait_idle();
+        }
+        result
     }).unwrap_or_else(|_| {
         log::error!("Panic in moq_subscribe_announces");
         make_error_result(
@@ -1859,6 +2651,8 @@ unsafe fn moq_subscribe_announces_impl(
 
     // Clone what we need for the async task
     let client_inner = client_ref.inner.clone();
+    let callback_gate = client_ref.callback_gate.clone();
+    let session_generation = inner.session_generation;
 
     // Spawn task to listen for announces
     let announce_task = RUNTIME.spawn(async move {
@@ -1869,41 +2663,20 @@ unsafe fn moq_subscribe_announces_impl(
         // Listen for announced namespaces
         // Note: Most relays don't forward announces to subscribers yet,
         // so this loop may never receive any announcements.
-        while let Some(mut announced) = subscriber.announced().await {
+        loop {
+            #[cfg(not(feature = "with_moq_draft18"))]
+            let next = subscriber.announced().await;
+            // Draft 18: inbound PUBLISH_NAMESPACE (renamed from ANNOUNCE)
+            #[cfg(feature = "with_moq_draft18")]
+            let next = subscriber.published_namespace().await;
+            let Some(mut announced) = next else { break };
+            #[cfg(not(feature = "with_moq_draft18"))]
             let namespace = announced.namespace.to_utf8_path();
+            #[cfg(feature = "with_moq_draft18")]
+            let namespace = announced.info.namespace.to_utf8_path();
             log::info!("Received namespace announcement: {}", namespace);
 
-            // Get the callback from client inner
-            let (callback, user_data) = {
-                let inner_result = client_inner.lock();
-                let inner = match inner_result {
-                    Ok(guard) => guard,
-                    Err(poisoned) => {
-                        log::warn!("Mutex poisoned in announce listener, recovering");
-                        poisoned.into_inner()
-                    }
-                };
-                (inner.announce_callback, inner.announce_user_data)
-            };
-
-            // Invoke callback if registered
-            if let Some(cb) = callback {
-                let namespace_cstr = match std::ffi::CString::new(namespace.clone()) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        log::error!("Invalid namespace string (contains null byte)");
-                        continue;
-                    }
-                };
-
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cb(
-                        user_data as *mut std::ffi::c_void,
-                        namespace_cstr.as_ptr(),
-                        std::ptr::null(), // track_name is null for namespace announcements
-                    );
-                }));
-            }
+            deliver_announce(&client_inner, &callback_gate, session_generation, &namespace);
 
             // Accept the announcement (required by protocol)
             if let Err(e) = announced.ok() {
@@ -1966,6 +2739,7 @@ pub unsafe extern "C" fn moq_subscribe_catalog(
     })
 }
 
+#[cfg_attr(feature = "with_moq_draft18", allow(unreachable_code))]
 unsafe fn moq_subscribe_catalog_impl(
     client: *mut MoqClient,
     namespace: *const c_char,
@@ -1995,6 +2769,15 @@ unsafe fn moq_subscribe_catalog_impl(
         }
     };
 
+    // Parse namespace
+    let track_namespace = match parse_full_track_name(&namespace_str, &track_name_str) {
+        Ok(ns) => ns,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+
     let client_ref = &*client;
     let inner_result = client_ref.inner.lock();
     let inner = match inner_result {
@@ -2010,9 +2793,6 @@ unsafe fn moq_subscribe_catalog_impl(
         return std::ptr::null_mut();
     }
 
-    // Parse namespace
-    let track_namespace = TrackNamespace::from_utf8_path(&namespace_str);
-
     // Get subscriber (we need to clone it to use in async context)
     let subscriber_impl = match inner.subscriber.as_ref() {
         Some(s) => s.clone(),
@@ -2022,7 +2802,30 @@ unsafe fn moq_subscribe_catalog_impl(
         }
     };
 
+    #[cfg(feature = "with_moq_draft18")]
+    let session_generation = inner.session_generation;
+    #[cfg(feature = "with_moq_draft18")]
+    let session_shared = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
+
     drop(inner);
+
+    // Draft 18 keeps the subscription alive itself (see keep_subscribed);
+    // the rest of this function is the other drafts' single attempt.
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        log::info!("Subscribing to catalog {}/{}", namespace_str, track_name_str);
+        return start_subscription(
+            client_ref.inner.clone(),
+            session_shared,
+            session_generation,
+            subscriber_impl,
+            track_namespace,
+            track_name_str,
+            None,
+            callback,
+            user_data as usize,
+        );
+    }
 
     // Create track subscription using the same pattern as moq_subscribe
     let tracks = Tracks::new(track_namespace.clone());
@@ -2042,14 +2845,18 @@ unsafe fn moq_subscribe_catalog_impl(
     let track_name_for_task = track_name_str.clone();
     
     // Spawn task to send subscribe request to relay
-    RUNTIME.spawn(async move {
+    let subscribe_task = RUNTIME.spawn(async move {
         if let Err(err) = subscriber_for_task.subscribe(track_writer).await {
             log::warn!("Failed to subscribe to catalog track {}: {}", track_name_for_task, err);
         }
     });
 
     // Get the track reader from TracksReader
-    let track_reader = match tracks_reader.subscribe(&track_name_str) {
+    #[cfg(not(feature = "with_moq_draft18"))]
+    let track_reader = tracks_reader.subscribe(&track_name_str);
+    #[cfg(feature = "with_moq_draft18")]
+    let track_reader = tracks_reader.subscribe(track_namespace.clone(), &track_name_str);
+    let track_reader = match track_reader {
         Some(tr) => tr,
         None => {
             set_last_error("Failed to get track reader for catalog (no track available)".to_string());
@@ -2062,16 +2869,24 @@ unsafe fn moq_subscribe_catalog_impl(
         namespace: track_namespace.clone(),
         track_name: track_name_str.clone(),
         data_callback: None, // We use catalog callback instead
+        catalog_callback: callback,
         user_data: user_data as usize,
         track: Some(track_reader.clone()),
         reader_task: None,
+        subscribe_task: Some(subscribe_task),
         subscribed: true,
+        callback_gate: Arc::new(CallbackGate::default()),
+        #[cfg(feature = "with_moq_draft18")]
+        active: false,
+        #[cfg(feature = "with_moq_draft18")]
+        inactive_reason: None,
+        #[cfg(feature = "with_moq_draft18")]
+        registration: None,
     }));
 
     // Clone values for the async task
     let track_namespace_log = track_namespace.clone();
     let track_name_log = track_name_str.clone();
-    let user_data_usize = user_data as usize;
     
     // Spawn task to read catalog data and parse it
     let inner_clone = subscriber_inner.clone();
@@ -2092,83 +2907,11 @@ unsafe fn moq_subscribe_catalog_impl(
             }
         };
 
-        log::debug!("Starting catalog reader for {:?}/{}", track_namespace_log, track_name_log);
-
-        // Get the mode - following moq-sub pattern
-        let mode_result = track.mode().await;
-        match mode_result {
-            Ok(mode) => {
-                use moq::serve::TrackReaderMode;
-                
-                match mode {
-                    TrackReaderMode::Subgroups(mut groups) => {
-                        log::debug!("Catalog {:?}/{} using Subgroups mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = groups.next().await {
-                            while let Ok(Some(mut object)) = group.next().await {
-                                // Read the complete catalog object
-                                let mut buf = Vec::with_capacity(object.size);
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    // Parse catalog and invoke callback
-                                    parse_and_invoke_catalog_callback(
-                                        &buf,
-                                        callback,
-                                        user_data_usize,
-                                        &track_namespace_log,
-                                        &track_name_log,
-                                    );
-                                }
-                            }
-                        }
-                        log::debug!("Catalog {:?}/{} subgroups ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Stream(mut stream) => {
-                        log::debug!("Catalog {:?}/{} using Stream mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(mut group)) = stream.next().await {
-                            while let Ok(Some(mut object)) = group.next().await {
-                                let mut buf = Vec::new();
-                                while let Ok(Some(chunk)) = object.read().await {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                
-                                if !buf.is_empty() {
-                                    parse_and_invoke_catalog_callback(
-                                        &buf,
-                                        callback,
-                                        user_data_usize,
-                                        &track_namespace_log,
-                                        &track_name_log,
-                                    );
-                                }
-                            }
-                        }
-                        log::debug!("Catalog {:?}/{} stream ended", track_namespace_log, track_name_log);
-                    }
-                    TrackReaderMode::Datagrams(mut datagrams) => {
-                        log::debug!("Catalog {:?}/{} using Datagrams mode", track_namespace_log, track_name_log);
-                        while let Ok(Some(datagram)) = datagrams.read().await {
-                            let buf = datagram.payload.to_vec();
-                            if !buf.is_empty() {
-                                parse_and_invoke_catalog_callback(
-                                    &buf,
-                                    callback,
-                                    user_data_usize,
-                                    &track_namespace_log,
-                                    &track_name_log,
-                                );
-                            }
-                        }
-                        log::debug!("Catalog {:?}/{} datagrams ended", track_namespace_log, track_name_log);
-                    }
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to get track mode for catalog {:?}/{}: {}", track_namespace_log, track_name_log, e);
-            }
-        }
+        let label = format!("catalog {:?}/{}", track_namespace_log, track_name_log);
+        read_track(track, &label, |buf| {
+            deliver_catalog(&inner_clone, buf, &track_namespace_log, &track_name_log)
+        })
+        .await;
     });
 
     // Store reader task
@@ -2190,6 +2933,638 @@ unsafe fn moq_subscribe_catalog_impl(
 
     log::info!("Subscribed to catalog {}/{}", namespace_str, track_name_str);
     Box::into_raw(Box::new(subscriber))
+}
+
+/// The message for a stream publish that could not open its subgroup.
+/// "cancelled" means nothing serves the track any more: every reader of the
+/// namespace's tracks is gone, which happens when the announce ended.
+fn describe_subgroup_error(error: &str) -> String {
+    if error == "cancelled" {
+        return "Failed to create subgroup: cancelled (the namespace is no longer announced: \
+                the relay refused or ended it, or the session ended)"
+            .to_string();
+    }
+    format!("Failed to create subgroup: {}", error)
+}
+
+/// Text for a REQUEST_ERROR code (draft-18 request error registry).
+#[cfg(feature = "with_moq_draft18")]
+fn request_error_name(code: u64) -> &'static str {
+    match code {
+        0x0 => "INTERNAL_ERROR",
+        0x1 => "UNAUTHORIZED",
+        0x2 => "TIMEOUT",
+        0x3 => "NOT_SUPPORTED",
+        0x4 => "MALFORMED_AUTH_TOKEN",
+        0x5 => "EXPIRED_AUTH_TOKEN",
+        0x6 => "GOING_AWAY",
+        0x9 => "EXCESSIVE_LOAD",
+        0x10 => "DOES_NOT_EXIST",
+        0x19 => "DUPLICATE_SUBSCRIPTION",
+        0x20 => "UNINTERESTED",
+        0x30 => "PREFIX_OVERLAP",
+        0x31 => "NAMESPACE_TOO_LARGE",
+        _ => "unknown code",
+    }
+}
+
+/// Why the relay refused a PUBLISH_NAMESPACE.
+#[cfg(feature = "with_moq_draft18")]
+fn describe_announce_refusal(error: &serve::ServeError) -> String {
+    match error {
+        // moq-relay-ietf answers a connection that may not publish with UNINTERESTED
+        serve::ServeError::Closed(code) if *code == 0x1 || *code == 0x20 => format!(
+            "Relay refused the namespace: {} (0x{:x}); this connection may not be allowed to publish",
+            request_error_name(*code),
+            code
+        ),
+        serve::ServeError::Closed(code) => {
+            format!("Relay refused the namespace: {} (0x{:x})", request_error_name(*code), code)
+        }
+        other => format!("Relay refused the namespace: {}", other),
+    }
+}
+
+/// Serves the SUBSCRIBE and TRACK_STATUS requests the relay sends for an
+/// accepted namespace, until the relay or the session ends it. Follows
+/// moq-transport's Publisher::publish_namespace, which does the same after
+/// sending the request but never reports the relay's answer.
+#[cfg(feature = "with_moq_draft18")]
+async fn serve_namespace(
+    request: moq::session::PublishNamespace,
+    tracks: serve::TracksReader,
+) -> Result<(), serve::ServeError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut subscribe_tasks = FuturesUnordered::new();
+    let mut status_tasks = FuturesUnordered::new();
+    let mut subscribe_done = false;
+    let mut status_done = false;
+
+    loop {
+        tokio::select! {
+            res = request.subscribed(), if !subscribe_done => {
+                match res? {
+                    Some(subscribed) => {
+                        let tracks = tracks.clone();
+                        subscribe_tasks.push(async move {
+                            if let Err(err) = MoqTransportPublisher::serve_subscribe(subscribed, tracks).await {
+                                log::warn!("Failed serving subscribe: {}", err);
+                            }
+                        });
+                    }
+                    None => subscribe_done = true,
+                }
+            },
+            res = request.track_status_requested(), if !status_done => {
+                match res? {
+                    Some(status) => {
+                        let tracks = tracks.clone();
+                        status_tasks.push(async move {
+                            if let Err(err) = MoqTransportPublisher::serve_track_status(status, tracks).await {
+                                log::warn!("Failed serving track status request: {}", err);
+                            }
+                        });
+                    }
+                    None => status_done = true,
+                }
+            },
+            Some(()) = subscribe_tasks.next() => {},
+            Some(()) = status_tasks.next() => {},
+            else => return Ok(()),
+        }
+    }
+}
+
+/// Removes a namespace the relay refused or ended, so that it can be
+/// announced again. Returns whether it removed one.
+#[cfg(feature = "with_moq_draft18")]
+fn forget_ended_namespace(inner: &mut ClientInner, namespace: &TrackNamespace) -> bool {
+    let ended = inner
+        .namespace_status
+        .get(namespace)
+        .is_some_and(|status| status.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+    if ended {
+        inner.namespace_status.remove(namespace);
+        inner.announced_namespaces.remove(namespace);
+    }
+    ended
+}
+
+/// Why a namespace cannot be published to, if the relay refused or ended it.
+#[cfg(feature = "with_moq_draft18")]
+fn namespace_problem(status: &NamespaceStatus) -> Option<String> {
+    status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Registers the namespace and starts a task that sends PUBLISH_NAMESPACE,
+/// awaits the relay's answer and serves the namespace once accepted. Never
+/// waits: the caller may be a frame thread. A refusal, or the relay ending
+/// the namespace later, is recorded in the namespace's status, where
+/// moq_create_publisher_ex and moq_publish_data find it.
+#[cfg(feature = "with_moq_draft18")]
+fn announce_in_background(
+    inner: &mut ClientInner,
+    mut publisher: MoqTransportPublisher,
+    namespace: TrackNamespace,
+    namespace_str: &str,
+) {
+    let (tracks_writer, _tracks_request, tracks_reader) = serve::Tracks::new(namespace.clone()).produce();
+    let status = NamespaceStatus::default();
+    inner.announced_namespaces.insert(namespace.clone(), tracks_writer);
+    inner.namespace_status.insert(namespace.clone(), status.clone());
+
+    let name = namespace_str.to_string();
+    let log_name = name.clone();
+    // Set by every connect; a client state without one is only built in tests
+    let session = inner.session_shared.clone().unwrap_or_else(SessionShared::new);
+    RUNTIME.spawn(follow_announce(session, status, name, async move {
+        let request = match publisher.publish_namespace_start(namespace).await {
+            Ok(request) => request,
+            Err(e) => return format!("Failed to send the announce: {}", e),
+        };
+        if let Err(e) = request.ok().await {
+            return describe_announce_refusal(&e);
+        }
+        log::info!("Relay accepted namespace {}", log_name);
+        match serve_namespace(request, tracks_reader).await {
+            Ok(()) => "The namespace is no longer announced".to_string(),
+            Err(e) => format!("The namespace ended: {}", e),
+        }
+    }));
+}
+
+/// Runs an announce to its end and records why it ended.
+#[cfg(feature = "with_moq_draft18")]
+async fn follow_announce(
+    session: Arc<SessionShared>,
+    status: NamespaceStatus,
+    namespace: String,
+    announce: impl std::future::Future<Output = String>,
+) {
+    let reason = tokio::select! {
+        reason = announce => {
+            // A refusal or a failure; the session's end below is routine.
+            log::warn!("Namespace {}: {}", namespace, reason);
+            reason
+        }
+        _ = session.wait_ended() => {
+            log::debug!("Namespace {}: the session ended", namespace);
+            "The session ended".to_string()
+        }
+    };
+    *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
+}
+
+/// First delay before a refused or ended subscription is tried again.
+#[cfg(feature = "with_moq_draft18")]
+const RESUBSCRIBE_FIRST_DELAY: Duration = Duration::from_millis(250);
+
+/// Longest delay between subscribe attempts, by how long the subscription
+/// has been waiting: `(waited at least, delay cap)`. The cap is how long a
+/// receiver waits, at worst, after its sender appears: 2 s when the sender
+/// was gone for under 2 minutes (a restart), 5 s under 10 minutes, 10 s
+/// after that.
+///
+/// The slow-down exists because every attempt uses a request ID. IDs are
+/// counted per session, shared by all of its subscribes and announces, and a
+/// moq-rs relay ends a session that has used 65,536 of them. At a flat 2 s,
+/// N waiting tracks would exhaust a session in about 36/N hours (3 tracks:
+/// 12 h). With this schedule a long wait costs 6 IDs a minute per track:
+/// about 182/N hours (3 tracks: 60 h, 10 tracks: 18 h).
+#[cfg(feature = "with_moq_draft18")]
+const RESUBSCRIBE_CAPS: [(Duration, Duration); 3] = [
+    (Duration::ZERO, Duration::from_secs(2)),
+    (Duration::from_secs(120), Duration::from_secs(5)),
+    (Duration::from_secs(600), Duration::from_secs(10)),
+];
+
+/// A subscription that lasted this long before it ended starts over with the
+/// first delay and a fresh waiting time; a shorter one keeps backing off, so
+/// a track that is accepted and ended at once is not retried four times a
+/// second.
+#[cfg(feature = "with_moq_draft18")]
+const RESUBSCRIBE_STABLE_AFTER: Duration = Duration::from_secs(10);
+
+/// Delays between subscribe attempts: doubling from the first delay to the
+/// cap for the time waited so far.
+#[cfg(feature = "with_moq_draft18")]
+struct Backoff {
+    next: Duration,
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl Backoff {
+    fn new() -> Self {
+        Backoff { next: RESUBSCRIBE_FIRST_DELAY }
+    }
+
+    fn reset(&mut self) {
+        self.next = RESUBSCRIBE_FIRST_DELAY;
+    }
+
+    /// The delay before the next attempt, `waited` after the subscription
+    /// was last active (or was created).
+    fn next_delay(&mut self, waited: Duration) -> Duration {
+        let cap = resubscribe_cap(waited);
+        let delay = self.next.min(cap);
+        self.next = (delay * 2).min(cap);
+        delay
+    }
+}
+
+#[cfg(feature = "with_moq_draft18")]
+fn resubscribe_cap(waited: Duration) -> Duration {
+    RESUBSCRIBE_CAPS
+        .iter()
+        .rev()
+        .find(|(from, _)| waited >= *from)
+        .map_or(RESUBSCRIBE_CAPS[0].1, |(_, cap)| *cap)
+}
+
+/// Text for a WebTransport close sent by the relay. The code names are
+/// moq-transport's session termination codes (SessionError::code).
+#[cfg(feature = "with_moq_draft18")]
+fn describe_session_close(code: u32, reason: &str) -> String {
+    let name = match code {
+        0x0 => Some("NO_ERROR"),
+        0x1 => Some("INTERNAL_ERROR"),
+        0x3 => Some("PROTOCOL_VIOLATION"),
+        0x4 => Some("INVALID_REQUEST_ID"),
+        0x5 => Some("DUPLICATE_TRACK_ALIAS"),
+        0x7 => Some("TOO_MANY_REQUESTS"),
+        _ => None,
+    };
+    let mut text = match name {
+        Some(name) => format!("relay closed the session: {} (code {})", name, code),
+        None => format!("relay closed the session: code {}", code),
+    };
+    if !reason.is_empty() {
+        text.push(' ');
+        text.push_str(reason);
+    }
+    if code == 0x7 {
+        text.push_str("; this session has used up its request IDs, connect again");
+    }
+    text
+}
+
+/// How one subscribe attempt ended, with the reason.
+#[cfg(feature = "with_moq_draft18")]
+enum AttemptEnd {
+    /// The relay did not accept the subscription.
+    Refused(String),
+    /// The subscription was accepted and ended later.
+    Ended(String),
+}
+
+/// Runs subscribe attempts until `keep_going` says stop, waiting between
+/// them with backoff. `on_inactive` receives the reason after each attempt.
+/// Aborting the task stops it at once, in an attempt or in a wait.
+#[cfg(feature = "with_moq_draft18")]
+async fn keep_subscribed<A, Fut>(
+    mut attempt: A,
+    keep_going: impl Fn() -> bool,
+    on_inactive: impl Fn(String),
+) where
+    A: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AttemptEnd>,
+{
+    let mut backoff = Backoff::new();
+    let mut waiting_since = std::time::Instant::now();
+    while keep_going() {
+        let started = std::time::Instant::now();
+        match attempt().await {
+            AttemptEnd::Refused(reason) => on_inactive(reason),
+            AttemptEnd::Ended(reason) => {
+                if started.elapsed() >= RESUBSCRIBE_STABLE_AFTER {
+                    backoff.reset();
+                    waiting_since = std::time::Instant::now();
+                }
+                on_inactive(reason);
+            }
+        }
+        tokio::time::sleep(backoff.next_delay(waiting_since.elapsed())).await;
+    }
+}
+
+/// Parameters of every SUBSCRIBE: the Largest Object filter (draft-18 section
+/// 5.1.2), "start after the largest object you have". Without a filter a
+/// subscription is unfiltered, and a relay may hand a new subscription what
+/// it still holds: moq-relay-ietf delivers the track's latest datagram again
+/// on every resubscribe.
+#[cfg(feature = "with_moq_draft18")]
+fn subscribe_params() -> moq::coding::KeyValuePairs {
+    let mut params = moq::coding::KeyValuePairs::default();
+    let filter = moq::message::SubscriptionFilter {
+        filter_type: moq::message::FilterType::LargestObject,
+        start_location: None,
+        end_group_id: None,
+    };
+    if let Err(e) = params.set_subscription_filter(&filter) {
+        // Not reachable for this fixed filter; an unfiltered subscribe still works.
+        log::error!("Failed to encode the subscription filter: {}", e);
+    }
+    params
+}
+
+/// One SUBSCRIBE: waits for the relay's answer, then delivers the track's
+/// objects until the subscription ends. Dropping the future (task abort)
+/// drops the subscription, which sends UNSUBSCRIBE.
+#[cfg(feature = "with_moq_draft18")]
+async fn subscribe_once(
+    mut subscriber: MoqTransportSubscriber,
+    inner: &Arc<Mutex<SubscriberInner>>,
+    namespace: &TrackNamespace,
+    track_name: &str,
+) -> AttemptEnd {
+    // How long objects that arrived before the end may still take to deliver
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let (writer, reader) = serve::Track::new(namespace.clone(), track_name).produce();
+    let subscription = match subscriber.subscribe_open_with_params(writer, subscribe_params()).await {
+        Ok(subscription) => subscription,
+        // Local refusal: the subscription this handle's track had before
+        // (unsubscribed or destroyed a moment ago) is still being torn down.
+        Err(serve::ServeError::Duplicate) => {
+            return AttemptEnd::Refused("the previous subscription to this track is still closing".to_string())
+        }
+        Err(e) => return AttemptEnd::Refused(format!("relay refused the subscription: {}", e)),
+    };
+    log::info!("Subscription to {:?}/{} accepted", namespace, track_name);
+    set_subscription_active(inner, true);
+
+    let label = format!("{:?}/{}", namespace, track_name);
+    let read = read_track(reader, &label, |buf| {
+        deliver_data(inner, buf);
+        deliver_catalog(inner, buf, namespace, track_name);
+    });
+    tokio::pin!(read);
+
+    let reason = tokio::select! {
+        closed = subscription.closed() => {
+            let _ = timeout(DRAIN_TIMEOUT, &mut read).await;
+            match (subscription.publish_done(), closed) {
+                (Some(done), _) => format!(
+                    "publisher ended the track: code {} {}",
+                    done.status_code, done.reason.0
+                ),
+                (None, Err(e)) => format!("subscription ended: {}", e),
+                (None, Ok(())) => "subscription ended".to_string(),
+            }
+        }
+        _ = &mut read => "track ended".to_string(),
+    };
+    set_subscription_active(inner, false);
+    AttemptEnd::Ended(reason)
+}
+
+#[cfg(feature = "with_moq_draft18")]
+fn set_subscription_active(inner: &Mutex<SubscriberInner>, active: bool) {
+    let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
+    inner.active = active;
+    if active {
+        inner.inactive_reason = None;
+    }
+}
+
+/// Runs a subscriber's keep-alive work until it finishes or its session ends,
+/// whichever is first, and then marks the subscription inactive. Ending with
+/// the session drops the work, and with it the subscription it holds.
+#[cfg(feature = "with_moq_draft18")]
+async fn run_subscription(
+    session: Arc<SessionShared>,
+    inner: Arc<Mutex<SubscriberInner>>,
+    work: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        _ = work => {}
+        _ = session.wait_ended() => {}
+    }
+    let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
+    inner.active = false;
+    if inner.subscribed {
+        inner.inactive_reason = Some("session ended".to_string());
+    }
+}
+
+/// Creates the subscriber handle and the task that keeps it subscribed for
+/// as long as the handle is subscribed and its session is connected.
+#[cfg(feature = "with_moq_draft18")]
+#[allow(clippy::too_many_arguments)]
+fn start_subscription(
+    client: Arc<Mutex<ClientInner>>,
+    session: Arc<SessionShared>,
+    session_generation: u64,
+    subscriber: MoqTransportSubscriber,
+    namespace: TrackNamespace,
+    track_name: String,
+    data_callback: MoqDataCallback,
+    catalog_callback: MoqCatalogCallback,
+    user_data: usize,
+) -> *mut MoqSubscriber {
+    // moq-transport refuses a second subscription to a track locally, before
+    // anything is sent; retrying that would never succeed.
+    let Some(registration) = session.register_track(&namespace, &track_name) else {
+        set_last_error(format!(
+            "Already subscribed to {}/{} on this client; unsubscribe or destroy the other subscriber first",
+            namespace.to_utf8_path().trim_start_matches('/'),
+            track_name
+        ));
+        return std::ptr::null_mut();
+    };
+
+    let inner = Arc::new(Mutex::new(SubscriberInner {
+        namespace: namespace.clone(),
+        track_name: track_name.clone(),
+        data_callback,
+        catalog_callback,
+        user_data,
+        track: None,
+        reader_task: None,
+        subscribe_task: None,
+        subscribed: true,
+        callback_gate: Arc::new(CallbackGate::default()),
+        active: false,
+        inactive_reason: None,
+        registration: Some(registration),
+    }));
+
+    let task_inner = inner.clone();
+    let task = RUNTIME.spawn(run_subscription(session, inner.clone(), async move {
+        let session_alive = || {
+            let client = client.lock().unwrap_or_else(|p| p.into_inner());
+            client.connected && client.session_generation == session_generation
+        };
+        keep_subscribed(
+            || subscribe_once(subscriber.clone(), &task_inner, &namespace, &track_name),
+            || session_alive() && task_inner.lock().unwrap_or_else(|p| p.into_inner()).subscribed,
+            |reason| {
+                log::warn!("Subscription to {:?}/{} not active: {}", namespace, track_name, reason);
+                let mut inner = task_inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner.active = false;
+                inner.inactive_reason = Some(reason);
+            },
+        )
+        .await;
+    }));
+    inner.lock().unwrap_or_else(|p| p.into_inner()).subscribe_task = Some(task);
+
+    Box::into_raw(Box::new(MoqSubscriber { inner }))
+}
+
+/// Reads every object of a subscribed track until the track ends and hands
+/// each non-empty payload to `deliver`, following the moq-sub pattern.
+async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u8])) {
+    use moq::serve::TrackReaderMode;
+
+    log::debug!("Starting track reader for {}", label);
+    let mode = match track.mode().await {
+        Ok(mode) => mode,
+        Err(e) => {
+            log::error!("Failed to get track mode for {}: {}", label, e);
+            return;
+        }
+    };
+
+    match mode {
+        TrackReaderMode::Subgroups(mut groups) => {
+            log::debug!("Track {} using Subgroups mode", label);
+            while let Ok(Some(mut group)) = groups.next().await {
+                log::trace!("Received group {} for {}", group.group_id, label);
+                while let Ok(Some(mut object)) = group.next().await {
+                    log::trace!("Received object {} in group {}", object.object_id, group.group_id);
+                    let mut buf = Vec::with_capacity(object.size);
+                    while let Ok(Some(chunk)) = object.read().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if !buf.is_empty() {
+                        deliver(&buf);
+                    }
+                }
+            }
+            log::debug!("Track {} subgroups ended", label);
+        }
+        TrackReaderMode::Stream(mut stream) => {
+            log::debug!("Track {} using Stream mode", label);
+            while let Ok(Some(mut group)) = stream.next().await {
+                while let Ok(Some(mut object)) = group.next().await {
+                    let mut buf = Vec::new();
+                    while let Ok(Some(chunk)) = object.read().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if !buf.is_empty() {
+                        deliver(&buf);
+                    }
+                }
+            }
+            log::debug!("Track {} stream ended", label);
+        }
+        TrackReaderMode::Datagrams(mut datagrams) => {
+            log::debug!("Track {} using Datagrams mode", label);
+            while let Ok(Some(datagram)) = datagrams.read().await {
+                if !datagram.payload.is_empty() {
+                    deliver(&datagram.payload);
+                }
+            }
+            log::debug!("Track {} datagrams ended", label);
+        }
+    }
+}
+
+/// Invokes the announce callback for a namespace the session of
+/// `generation` received. Runs under the client's callback gate and reads
+/// the callback inside it, so that after moq_subscribe_announces (replace or
+/// unregister), moq_disconnect or moq_client_destroy has returned, the
+/// callback they retired is not running and is not invoked.
+fn deliver_announce(client: &Mutex<ClientInner>, gate: &CallbackGate, generation: u64, namespace: &str) {
+    let Ok(namespace) = CString::new(namespace) else {
+        log::error!("Invalid namespace string (contains null byte)");
+        return;
+    };
+    gate.run(|| {
+        let (callback, user_data) = {
+            let inner = client.lock().unwrap_or_else(|p| p.into_inner());
+            if !inner.connected || inner.session_generation != generation {
+                return;
+            }
+            (inner.announce_callback, inner.announce_user_data)
+        };
+        let Some(callback) = callback else { return };
+        let _scope = RuntimeCallbackScope::enter();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // track_name is null for namespace announcements
+            unsafe { callback(user_data as *mut std::ffi::c_void, namespace.as_ptr(), std::ptr::null()) };
+        }));
+    });
+}
+
+thread_local! {
+    // Set while a data, catalog, announce or CONNECTED callback runs on this thread
+    static IN_RUNTIME_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks this thread as running a callback on a runtime worker, where the
+/// library must not block on the runtime (moq_connect would panic).
+struct RuntimeCallbackScope(#[allow(dead_code)] LibraryCallbackScope);
+
+impl RuntimeCallbackScope {
+    fn enter() -> Self {
+        IN_RUNTIME_CALLBACK.with(|depth| depth.set(depth.get() + 1));
+        RuntimeCallbackScope(LibraryCallbackScope::enter())
+    }
+}
+
+impl Drop for RuntimeCallbackScope {
+    fn drop(&mut self) {
+        IN_RUNTIME_CALLBACK.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Invokes the subscriber's data callback with `buf`.
+///
+/// The callback runs under the subscriber's callback gate, not its lock, so
+/// it may call back into the library. moq_unsubscribe and
+/// moq_subscriber_destroy clear the callback under the lock and then wait on
+/// the gate: once they return (to a thread that is not itself inside a
+/// library callback), no callback is running and none will start.
+fn deliver_data(subscriber: &Mutex<SubscriberInner>, buf: &[u8]) {
+    let gate = lock_subscriber(subscriber).callback_gate.clone();
+    gate.run(|| {
+        let (callback, user_data) = {
+            let inner = lock_subscriber(subscriber);
+            (inner.data_callback, inner.user_data)
+        };
+        if let Some(callback) = callback {
+            log::debug!("Invoking callback with {} bytes", buf.len());
+            let _scope = RuntimeCallbackScope::enter();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unsafe { callback(user_data as *mut std::ffi::c_void, buf.as_ptr(), buf.len()) };
+            }));
+        }
+    });
+}
+
+/// Catalog counterpart of [`deliver_data`], with the same guarantee.
+fn deliver_catalog(subscriber: &Mutex<SubscriberInner>, buf: &[u8], namespace: &TrackNamespace, track_name: &str) {
+    let gate = lock_subscriber(subscriber).callback_gate.clone();
+    gate.run(|| {
+        let (callback, user_data) = {
+            let inner = lock_subscriber(subscriber);
+            (inner.catalog_callback, inner.user_data)
+        };
+        if callback.is_some() {
+            let _scope = RuntimeCallbackScope::enter();
+            parse_and_invoke_catalog_callback(buf, callback, user_data, namespace, track_name);
+        }
+    });
+}
+
+fn lock_subscriber(subscriber: &Mutex<SubscriberInner>) -> std::sync::MutexGuard<'_, SubscriberInner> {
+    subscriber.lock().unwrap_or_else(|poisoned| {
+        log::warn!("Mutex poisoned in subscriber callback, recovering");
+        poisoned.into_inner()
+    })
 }
 
 /// Helper function to parse catalog JSON and invoke the callback.
@@ -2365,7 +3740,13 @@ pub extern "C" fn moq_version() -> *const c_char {
         VERSION.as_ptr() as *const c_char
     }
     
-    #[cfg(not(any(feature = "with_moq", feature = "with_moq_draft07")))]
+    #[cfg(feature = "with_moq_draft18")]
+    {
+        const VERSION: &[u8] = b"moq_ffi 0.1.0 (IETF Draft 18)\0";
+        VERSION.as_ptr() as *const c_char
+    }
+    
+    #[cfg(not(any(feature = "with_moq", feature = "with_moq_draft07", feature = "with_moq_draft18")))]
     {
         // Stub build - no MoQ transport
         const VERSION: &[u8] = b"moq_ffi 0.1.0 (stub)\0";
@@ -2415,6 +3796,19 @@ pub extern "C" fn moq_last_error() -> *const c_char {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    thread_local! {
+        // Runs on the connecting thread between the failed attempt's cleanup
+        // and its FAILED report: the window another thread could act in.
+        static CONNECT_FAILURE_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_connect_failure_report() {
+        let hook = CONNECT_FAILURE_HOOK.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     /* ───────────────────────────────────────────────
      * Lifecycle Tests
@@ -3608,6 +5002,1421 @@ mod tests {
             assert!(duration.as_secs() < 1, 
                 "Should fail immediately when not connected, not wait for timeout");
             
+            unsafe { moq_client_destroy(client); }
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Session End Reporting Tests
+     * ─────────────────────────────────────────────── */
+
+    mod session_end {
+        use super::*;
+
+        /// Records connection states; optionally calls back into the library.
+        struct Recorder {
+            states: Mutex<Vec<MoqConnectionState>>,
+            client: std::sync::atomic::AtomicPtr<MoqClient>,
+            disconnect_on_failed: bool,
+            connected_seen_in_callback: Mutex<Option<bool>>,
+        }
+
+        impl Recorder {
+            fn new(disconnect_on_failed: bool) -> Self {
+                Recorder {
+                    states: Mutex::new(Vec::new()),
+                    client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                    disconnect_on_failed,
+                    connected_seen_in_callback: Mutex::new(None),
+                }
+            }
+            fn states(&self) -> Vec<MoqConnectionState> {
+                self.states.lock().unwrap().clone()
+            }
+        }
+
+        unsafe extern "C" fn record(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+            let recorder = &*(user_data as *const Recorder);
+            recorder.states.lock().unwrap().push(state);
+            let client = recorder.client.load(std::sync::atomic::Ordering::SeqCst);
+            if state == MoqConnectionState::MoqStateFailed && !client.is_null() {
+                // Re-entrant calls from the callback must not deadlock.
+                *recorder.connected_seen_in_callback.lock().unwrap() = Some(moq_is_connected(client));
+                if recorder.disconnect_on_failed {
+                    let result = moq_disconnect(client);
+                    if !result.message.is_null() {
+                        moq_free_str(result.message);
+                    }
+                }
+            }
+        }
+
+        /// A client as a successful connect leaves it: connected, with a callback
+        /// and a session of the returned generation.
+        fn connected_client(recorder: &Recorder) -> (*mut MoqClient, u64) {
+            let client = moq_client_create();
+            recorder.client.store(client, std::sync::atomic::Ordering::SeqCst);
+            let mut inner = unsafe { (*client).inner.lock().unwrap() };
+            inner.connected = true;
+            inner.url = Some("https://relay.example.com/TOKEN".to_string());
+            inner.connection_callback = Some(record);
+            inner.connection_user_data = recorder as *const Recorder as usize;
+            inner.session_generation += 1;
+            let generation = inner.session_generation;
+            drop(inner);
+            (client, generation)
+        }
+
+        fn end_session(client: *mut MoqClient, generation: u64, state: MoqConnectionState) {
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            report_session_end(&inner, &gate, generation, state, "Session ended: test", &UrlSecrets::default());
+        }
+
+        unsafe extern "C" fn record_last_error(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+            if state == MoqConnectionState::MoqStateFailed {
+                let ptr = moq_last_error();
+                let text = if ptr.is_null() { String::new() } else { CStr::from_ptr(ptr).to_string_lossy().to_string() };
+                *(*(user_data as *const Mutex<Option<String>>)).lock().unwrap() = Some(text);
+            }
+        }
+
+        #[test]
+        fn test_session_end_reason_is_the_callbacks_last_error() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let seen: Mutex<Option<String>> = Mutex::new(None);
+            {
+                let mut inner = unsafe { (*client).inner.lock().unwrap() };
+                inner.connection_callback = Some(record_last_error);
+                inner.connection_user_data = &seen as *const _ as usize;
+                // The session's own secrets are used, not the URL stored now.
+                inner.url = None;
+            }
+            let secrets = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/SECRET-TOKEN").unwrap());
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            // Run on another thread: the reason must be set on the callback's thread.
+            std::thread::spawn(move || {
+                report_session_end(
+                    &inner,
+                    &gate,
+                    generation,
+                    MoqConnectionState::MoqStateFailed,
+                    "Session ended: closed by peer: 3 (bad path /SECRET-TOKEN)",
+                    &secrets,
+                );
+            })
+            .join()
+            .unwrap();
+            let text = seen.lock().unwrap().clone().expect("FAILED callback did not run");
+            assert_eq!(text, "Session ended: closed by peer: 3 (bad path /<redacted>)");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_url_secrets_cover_every_path_segment_and_the_query() {
+            let url = url::Url::parse("https://user:PASSWORD1@relay.example.com/v1/TOKEN-abc123?key=QUERYSECRET&x=1").unwrap();
+            let secrets = UrlSecrets::from_url(&url);
+            // The text names only a segment, not the whole path.
+            assert_eq!(secrets.redact("unknown scope TOKEN-abc123"), "unknown scope <redacted>");
+            assert_eq!(secrets.redact("bad path /v1/TOKEN-abc123"), "bad path /<redacted>");
+            assert_eq!(secrets.redact("query key=QUERYSECRET&x=1 refused"), "query <redacted> refused");
+            assert_eq!(secrets.redact("value QUERYSECRET"), "value <redacted>");
+            // A relay may echo a value decoded: both forms are removed.
+            let encoded = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/seg%2Bment?key=abc%2Fdef%3D%3D&t=a+b+c+d").unwrap());
+            assert_eq!(encoded.redact("bad token abc/def== here"), "bad token <redacted> here");
+            assert_eq!(encoded.redact("bad token abc%2Fdef%3D%3D here"), "bad token <redacted> here");
+            assert_eq!(encoded.redact("path seg+ment"), "path <redacted>");
+            assert_eq!(encoded.redact("value a b c d"), "value <redacted>");
+            // An escape that ends the text is decoded too.
+            assert_eq!(percent_decode("abc%3D", false), "abc=");
+            assert_eq!(percent_decode("%2F", false), "/");
+            assert_eq!(percent_decode("abc%3", false), "abc%3");
+            assert_eq!(percent_decode("abc%", false), "abc%");
+            assert_eq!(percent_decode("a+b%20c", true), "a b c");
+            // A query key is an ordinary word, not a secret.
+            let keyed = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/?token=QUERYSECRET").unwrap());
+            assert_eq!(keyed.redact("malformed auth token QUERYSECRET"), "malformed auth token <redacted>");
+            assert_eq!(secrets.redact("login PASSWORD1"), "login <redacted>");
+            // Short parts ("v1", "x", "1") are left alone: redacting them would garble the text.
+            assert_eq!(secrets.redact("moqt v1 code=1 x"), "moqt v1 code=1 x");
+            // Nothing secret in the URL: text passes through.
+            let plain = UrlSecrets::from_url(&url::Url::parse("https://relay.example.com/").unwrap());
+            assert_eq!(plain.redact("closed: code=3"), "closed: code=3");
+        }
+
+        #[test]
+        fn test_connect_failure_text_is_redacted() {
+            // The host is the only part of the URL the failure names; make it the secret-bearing part's twin.
+            let client = moq_client_create();
+            let url = CString::new("https://tokenhost-secret.invalid:4443/tokenhost-secret?k=tokenhost-secret").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorConnectionFailed);
+            let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(result.message); }
+            assert!(!message.contains("tokenhost-secret"), "{}", message);
+            let ptr = moq_last_error();
+            let last = unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() };
+            assert!(!last.contains("tokenhost-secret"), "{}", last);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_connect_on_a_connected_client_is_refused_and_changes_nothing() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let other = Recorder::new(false);
+            let url = CString::new("https://other.example.com/OTHER-TOKEN").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), Some(record), &other as *const Recorder as *mut std::ffi::c_void) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInternal);
+            let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(result.message); }
+            assert!(message.contains("already connected"), "{}", message);
+            assert!(other.states().is_empty(), "the refused connect invoked its callback");
+            {
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(inner.connected);
+                assert_eq!(inner.session_generation, generation);
+                assert_eq!(inner.url.as_deref(), Some("https://relay.example.com/TOKEN"));
+                assert_eq!(inner.connection_user_data, &recorder as *const Recorder as usize);
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_connect_while_another_connect_runs_is_refused() {
+            let client = moq_client_create();
+            unsafe { (*client).inner.lock().unwrap().connecting = true; }
+            let url = CString::new("https://relay.example.com").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInternal);
+            unsafe { moq_free_str(result.message); }
+            unsafe { (*client).inner.lock().unwrap().connecting = false; }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        struct SendPtr(*mut MoqClient);
+        unsafe impl Send for SendPtr {}
+
+        /// Starts a connect to an address that never answers (the discard
+        /// port on loopback) on its own thread; returns once it is pending.
+        fn pending_connect(client: *mut MoqClient) -> std::thread::JoinHandle<(MoqResultCode, String, std::time::Duration)> {
+            let state = unsafe { (*client).inner.clone() };
+            let pointer = SendPtr(client);
+            let thread = std::thread::spawn(move || {
+                let pointer = pointer;
+                let url = CString::new("https://127.0.0.1:9/TOKEN").unwrap();
+                let start = std::time::Instant::now();
+                let result = unsafe { moq_connect(pointer.0, url.as_ptr(), None, std::ptr::null_mut()) };
+                let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+                unsafe { moq_free_str(result.message); }
+                (result.code, message, start.elapsed())
+            });
+            while !state.lock().unwrap().connecting {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Let the attempt get into its dial.
+            std::thread::sleep(Duration::from_millis(100));
+            thread
+        }
+
+        #[test]
+        fn test_destroy_during_a_pending_connect_cancels_it() {
+            let client = moq_client_create();
+            let attempt = pending_connect(client);
+            unsafe { moq_client_destroy(client); }
+            let (code, message, took) = attempt.join().unwrap();
+            assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
+            assert_eq!(message, CONNECT_CANCELLED);
+            assert!(took < Duration::from_secs(5), "the cancelled connect returned after {:?}", took);
+        }
+
+        #[test]
+        fn test_two_session_end_callbacks_disconnecting_each_other_do_not_deadlock() {
+            struct Other {
+                client: std::sync::atomic::AtomicPtr<MoqClient>,
+                both_running: &'static std::sync::Barrier,
+            }
+            unsafe extern "C" fn disconnect_other(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+                if state == MoqConnectionState::MoqStateFailed {
+                    let other = &*(user_data as *const Other);
+                    other.both_running.wait();
+                    let result = moq_disconnect(other.client.load(std::sync::atomic::Ordering::SeqCst));
+                    if !result.message.is_null() {
+                        moq_free_str(result.message);
+                    }
+                }
+            }
+            let barrier: &'static std::sync::Barrier = Box::leak(Box::new(std::sync::Barrier::new(2)));
+            let mut ends = Vec::new();
+            let clients = [moq_client_create(), moq_client_create()];
+            for (index, client) in clients.iter().enumerate() {
+                // Leaked: a deadlocked callback thread would otherwise read freed memory.
+                let other: &'static Other = Box::leak(Box::new(Other {
+                    client: std::sync::atomic::AtomicPtr::new(clients[1 - index]),
+                    both_running: barrier,
+                }));
+                let mut inner = unsafe { (**client).inner.lock().unwrap() };
+                inner.connected = true;
+                inner.connection_callback = Some(disconnect_other);
+                inner.connection_user_data = other as *const Other as usize;
+                inner.session_generation += 1;
+                let generation = inner.session_generation;
+                drop(inner);
+                ends.push(unsafe { ((**client).inner.clone(), (**client).callback_gate.clone(), generation) });
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (inner, gate, generation) in ends {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default());
+                    let _ = tx.send(());
+                });
+            }
+            let deadline = Duration::from_secs(5);
+            assert!(
+                rx.recv_timeout(deadline).is_ok() && rx.recv_timeout(deadline).is_ok(),
+                "A's session-end callback disconnecting B while B's disconnects A deadlocked"
+            );
+            for client in clients {
+                unsafe { moq_client_destroy(client); }
+            }
+        }
+
+        #[test]
+        fn test_disconnect_during_a_pending_connect_frees_the_client_for_a_new_one() {
+            let client = moq_client_create();
+            let first = pending_connect(client);
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+
+            // A new attempt starts at once; it is not "already connecting".
+            let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+            let second = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            let second_message = unsafe { CStr::from_ptr(second.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(second.message); }
+            assert_eq!(second.code, MoqResultCode::MoqErrorConnectionFailed, "{}", second_message);
+            assert!(!second_message.contains("already"), "{}", second_message);
+
+            let (code, message, took) = first.join().unwrap();
+            assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
+            assert_eq!(message, CONNECT_CANCELLED);
+            assert!(took < Duration::from_secs(5), "the cancelled connect returned after {:?}", took);
+            {
+                // Neither attempt installed a session or left state behind.
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(!inner.connected && !inner.connecting && inner.url.is_none());
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_no_failed_callback_after_a_destroy_that_raced_the_failure() {
+            // The attempt fails; before it reports FAILED, the client is
+            // destroyed (as another thread could do at that moment).
+            let recorder = Recorder::new(false);
+            let client = moq_client_create();
+            let pointer = client as usize;
+            CONNECT_FAILURE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || unsafe { moq_client_destroy(pointer as *mut MoqClient) }));
+            });
+            let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), Some(record), &recorder as *const Recorder as *mut std::ffi::c_void) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorConnectionFailed);
+            unsafe { moq_free_str(result.message); }
+            assert_eq!(
+                recorder.states(),
+                vec![MoqConnectionState::MoqStateConnecting],
+                "FAILED was reported after moq_client_destroy had returned"
+            );
+        }
+
+        unsafe extern "C" fn count_announce(user_data: *mut std::ffi::c_void, _namespace: *const c_char, _track: *const c_char) {
+            (*(user_data as *const std::sync::atomic::AtomicUsize)).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[test]
+        fn test_no_announce_callback_after_unregister_or_disconnect() {
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            {
+                let mut state = inner.lock().unwrap();
+                state.announce_callback = Some(count_announce);
+                state.announce_user_data = &count as *const _ as usize;
+            }
+            deliver_announce(&inner, &gate, generation, "/test/ns");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // Unregistered: a listener that had already received an announce delivers nothing.
+            let result = unsafe { moq_subscribe_announces(client, None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            deliver_announce(&inner, &gate, generation, "/test/ns");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "announce callback ran after unregistering");
+
+            // Registered again, then disconnected: the old session's listener delivers nothing.
+            {
+                let mut state = inner.lock().unwrap();
+                state.announce_callback = Some(count_announce);
+                state.announce_user_data = &count as *const _ as usize;
+            }
+            unsafe { moq_disconnect(client); }
+            deliver_announce(&inner, &gate, generation, "/test/ns");
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "announce callback ran after disconnect");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_failed_connect_leaves_the_client_reusable() {
+            let client = moq_client_create();
+            let url = CString::new("https://moq-ffi-test.invalid:4443/TOKEN").unwrap();
+            for _ in 0..2 {
+                let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+                assert_eq!(result.code, MoqResultCode::MoqErrorConnectionFailed);
+                unsafe { moq_free_str(result.message); }
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(!inner.connecting && !inner.connected && inner.url.is_none());
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_session_end_reason_prefers_the_close_reason() {
+            assert_eq!(
+                session_end_reason(
+                    Some("decode error: fill buffer"),
+                    Some("webtransport error: closed: code=3 reason=scope resolution failed")
+                ),
+                "Session ended: webtransport error: closed: code=3 reason=scope resolution failed (decode error: fill buffer)"
+            );
+            // The session's error already says how the connection closed.
+            assert_eq!(
+                session_end_reason(
+                    Some("webtransport error: session error: connection error: timed out"),
+                    Some("connection error: timed out")
+                ),
+                "Session ended: webtransport error: session error: connection error: timed out"
+            );
+            assert_eq!(session_end_reason(Some("internal error"), None), "Session ended: internal error");
+            assert_eq!(session_end_reason(None, None), "Session ended: closed");
+        }
+
+        unsafe extern "C" fn reconnect_on_failed(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+            if state == MoqConnectionState::MoqStateFailed {
+                let recorder = &*(user_data as *const Recorder);
+                let client = recorder.client.load(std::sync::atomic::Ordering::SeqCst);
+                // Reconnecting blocks on the runtime; .invalid never resolves.
+                let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+                let result = moq_connect(client, url.as_ptr(), None, std::ptr::null_mut());
+                recorder.states.lock().unwrap().push(MoqConnectionState::MoqStateConnecting);
+                *recorder.connected_seen_in_callback.lock().unwrap() =
+                    Some(result.code == MoqResultCode::MoqErrorConnectionFailed);
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+        }
+
+        #[test]
+        fn test_reconnect_from_session_end_callback_works() {
+            // The session's task reports the end; a callback that reconnects
+            // (which blocks on the runtime) must not run on a runtime worker.
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            unsafe { (*client).inner.lock().unwrap().connection_callback = Some(reconnect_on_failed); }
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            let task = RUNTIME.spawn(report_session_end_from_task(
+                inner,
+                gate,
+                generation,
+                MoqConnectionState::MoqStateFailed,
+                "Session ended: test".to_string(),
+                UrlSecrets::default(),
+            ));
+            let _ = RUNTIME.block_on(task);
+            assert_eq!(
+                *recorder.connected_seen_in_callback.lock().unwrap(),
+                Some(true),
+                "moq_connect from the session-end callback did not return a connection failure"
+            );
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_session_error_reports_failed_and_clears_state() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            end_session(client, generation, MoqConnectionState::MoqStateFailed);
+            assert_eq!(recorder.states(), vec![MoqConnectionState::MoqStateFailed]);
+            assert!(!unsafe { moq_is_connected(client) });
+            assert_eq!(*recorder.connected_seen_in_callback.lock().unwrap(), Some(false));
+            assert!(unsafe { (*client).inner.lock().unwrap().url.is_none() }, "URL kept after session end");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_clean_session_end_reports_disconnected() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            end_session(client, generation, MoqConnectionState::MoqStateDisconnected);
+            assert_eq!(recorder.states(), vec![MoqConnectionState::MoqStateDisconnected]);
+            assert!(!unsafe { moq_is_connected(client) });
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_no_report_after_caller_disconnected() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            // The run task of the old session ends after disconnect returned.
+            end_session(client, generation, MoqConnectionState::MoqStateFailed);
+            assert_eq!(recorder.states(), vec![MoqConnectionState::MoqStateDisconnected]);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_no_report_after_destroy() {
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            unsafe { moq_client_destroy(client); }
+            report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default());
+            assert!(recorder.states().is_empty());
+        }
+
+        #[test]
+        fn test_disconnect_from_failed_callback_does_not_deadlock() {
+            let recorder = Recorder::new(true);
+            let (client, generation) = connected_client(&recorder);
+            end_session(client, generation, MoqConnectionState::MoqStateFailed);
+            assert_eq!(
+                recorder.states(),
+                vec![MoqConnectionState::MoqStateFailed, MoqConnectionState::MoqStateDisconnected]
+            );
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_disconnect_waits_for_running_session_end_callback() {
+            // A session-end callback runs on a runtime thread; a disconnect from
+            // another thread must not return until it has finished.
+            static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            unsafe extern "C" fn slow(_user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+                if state == MoqConnectionState::MoqStateFailed {
+                    ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let recorder = Recorder::new(false);
+            let (client, generation) = connected_client(&recorder);
+            unsafe { (*client).inner.lock().unwrap().connection_callback = Some(slow); }
+            let (inner, gate) = unsafe { ((*client).inner.clone(), (*client).callback_gate.clone()) };
+            let ender = std::thread::spawn(move || {
+                report_session_end(&inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default());
+            });
+            while !ENTERED.load(std::sync::atomic::Ordering::SeqCst) && !ender.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(ENTERED.load(std::sync::atomic::Ordering::SeqCst), "session end was not reported");
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            assert!(FINISHED.load(std::sync::atomic::Ordering::SeqCst), "disconnect returned while the callback ran");
+            ender.join().unwrap();
+            unsafe { moq_client_destroy(client); }
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Subscriber Callback Lifetime Tests
+     * ─────────────────────────────────────────────── */
+
+    mod subscriber_callbacks {
+        use super::*;
+
+        #[test]
+        fn test_cancelled_subgroup_error_says_the_namespace_is_gone() {
+            let text = describe_subgroup_error("cancelled");
+            assert!(text.starts_with("Failed to create subgroup: cancelled"), "{}", text);
+            assert!(text.contains("no longer announced"), "{}", text);
+            assert_eq!(describe_subgroup_error("closed, code=3"), "Failed to create subgroup: closed, code=3");
+        }
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn count_data(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+            (*(user_data as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe extern "C" fn count_catalog(user_data: *mut std::ffi::c_void, _tracks: *const MoqTrackInfo, _count: usize) {
+            (*(user_data as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// A subscriber as moq_subscribe builds it, plus the Arc a reader task holds.
+        fn subscriber_with(counter: &AtomicUsize, catalog: bool) -> (*mut MoqSubscriber, Arc<Mutex<SubscriberInner>>) {
+            let inner = Arc::new(Mutex::new(SubscriberInner {
+                namespace: TrackNamespace::from_utf8_path("test/ns"),
+                track_name: "primary".to_string(),
+                data_callback: if catalog { None } else { Some(count_data) },
+                catalog_callback: if catalog { Some(count_catalog) } else { None },
+                user_data: counter as *const AtomicUsize as usize,
+                track: None,
+                reader_task: None,
+                subscribe_task: None,
+                subscribed: true,
+                callback_gate: Arc::new(CallbackGate::default()),
+                #[cfg(feature = "with_moq_draft18")]
+                active: false,
+                #[cfg(feature = "with_moq_draft18")]
+                inactive_reason: Some("relay refused the subscription: not found".to_string()),
+                #[cfg(feature = "with_moq_draft18")]
+                registration: None,
+            }));
+            let subscriber = Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() }));
+            (subscriber, inner)
+        }
+
+        /// Stands in for the session's `Subscribe` handle, whose drop sends UNSUBSCRIBE.
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// Installs a never-ending subscribe task and returns the flag set when it is dropped.
+        fn install_subscribe_task(inner: &Arc<Mutex<SubscriberInner>>) -> Arc<std::sync::atomic::AtomicBool> {
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let guard = DropFlag(dropped.clone());
+            let task = RUNTIME.spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            inner.lock().unwrap().subscribe_task = Some(task);
+            dropped
+        }
+
+        fn wait_for(flag: &std::sync::atomic::AtomicBool) -> bool {
+            for _ in 0..100 {
+                if flag.load(Ordering::SeqCst) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        }
+
+        #[test]
+        fn test_unsubscribe_ends_subscribe_task() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            let dropped = install_subscribe_task(&reader_view);
+            let result = unsafe { moq_unsubscribe(subscriber) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            assert!(wait_for(&dropped), "subscribe task (and its UNSUBSCRIBE) still alive after unsubscribe");
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_destroy_ends_subscribe_task() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            let dropped = install_subscribe_task(&reader_view);
+            unsafe { moq_subscriber_destroy(subscriber); }
+            assert!(wait_for(&dropped), "subscribe task (and its UNSUBSCRIBE) still alive after destroy");
+        }
+
+        const CATALOG_JSON: &[u8] = br#"{"version":1,"streamingFormat":1,"streamingFormatVersion":"0.2","supportsDeltaUpdates":false,"commonTrackFields":{},"tracks":[]}"#;
+
+        unsafe extern "C" fn connect_from_data_callback(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+            let client = moq_client_create();
+            let url = CString::new("https://moq-ffi-test.invalid:4443").unwrap();
+            let result = moq_connect(client, url.as_ptr(), None, std::ptr::null_mut());
+            *(*(user_data as *const Mutex<Option<MoqResultCode>>)).lock().unwrap() = Some(result.code);
+            if !result.message.is_null() {
+                moq_free_str(result.message);
+            }
+            moq_client_destroy(client);
+        }
+
+        #[test]
+        fn test_connect_from_a_data_callback_is_refused_not_a_panic() {
+            // Data callbacks run on runtime workers, where moq_connect cannot block.
+            let seen: Arc<Mutex<Option<MoqResultCode>>> = Arc::new(Mutex::new(None));
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            {
+                let mut inner = reader_view.lock().unwrap();
+                inner.data_callback = Some(connect_from_data_callback);
+                inner.user_data = Arc::as_ptr(&seen) as usize;
+            }
+            let task = RUNTIME.spawn(async move { deliver_data(&reader_view, b"payload") });
+            let _ = RUNTIME.block_on(task);
+            assert_eq!(*seen.lock().unwrap(), Some(MoqResultCode::MoqErrorUnsupported));
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        /// What a cross-calling callback needs: the handle to act on, and a
+        /// barrier so that both callbacks are running before either acts.
+        struct Cross {
+            other: std::sync::atomic::AtomicPtr<MoqSubscriber>,
+            client: std::sync::atomic::AtomicPtr<MoqClient>,
+            both_running: std::sync::Barrier,
+        }
+
+        /// Runs `a` and `b` on two threads; true if both finish within 5 s.
+        fn both_finish(a: impl FnOnce() + Send + 'static, b: impl FnOnce() + Send + 'static) -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx2 = tx.clone();
+            std::thread::spawn(move || { a(); let _ = tx.send(()); });
+            std::thread::spawn(move || { b(); let _ = tx2.send(()); });
+            let deadline = Duration::from_secs(5);
+            rx.recv_timeout(deadline).is_ok() && rx.recv_timeout(deadline).is_ok()
+        }
+
+        #[test]
+        fn test_a_callback_may_unsubscribe_and_query_its_own_subscriber() {
+            unsafe extern "C" fn unsubscribe_self(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+                let subscriber = (*(user_data as *const std::sync::atomic::AtomicPtr<MoqSubscriber>)).load(Ordering::SeqCst);
+                assert!(!moq_is_subscribed(subscriber) || true);
+                let result = moq_unsubscribe(subscriber);
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+            let counter = AtomicUsize::new(0);
+            let (subscriber, view) = subscriber_with(&counter, false);
+            let handle: &'static std::sync::atomic::AtomicPtr<MoqSubscriber> =
+                Box::leak(Box::new(std::sync::atomic::AtomicPtr::new(subscriber)));
+            {
+                let mut inner = view.lock().unwrap();
+                inner.data_callback = Some(unsubscribe_self);
+                inner.user_data = handle as *const _ as usize;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { deliver_data(&view, b"payload"); let _ = tx.send(()); });
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "unsubscribing from the subscriber's own callback deadlocked");
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_two_callbacks_unsubscribing_each_other_do_not_deadlock() {
+            let counter = AtomicUsize::new(0);
+            let (sub_a, view_a) = subscriber_with(&counter, false);
+            let (sub_b, view_b) = subscriber_with(&counter, false);
+            // Leaked: a deadlocked callback thread would otherwise read freed memory.
+            let cross_a: &'static Cross = Box::leak(Box::new(Cross {
+                other: std::sync::atomic::AtomicPtr::new(sub_b),
+                client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                both_running: std::sync::Barrier::new(2),
+            }));
+            let cross_b: &'static Cross = Box::leak(Box::new(Cross {
+                other: std::sync::atomic::AtomicPtr::new(sub_a),
+                client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                both_running: std::sync::Barrier::new(2),
+            }));
+            // One barrier for both: each callback waits until the other runs too.
+            let shared: &'static std::sync::Barrier = Box::leak(Box::new(std::sync::Barrier::new(2)));
+            unsafe extern "C" fn cross_unsubscribe(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+                let (cross, barrier) = &*(user_data as *const (&'static Cross, &'static std::sync::Barrier));
+                barrier.wait();
+                let result = moq_unsubscribe(cross.other.load(Ordering::SeqCst));
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+            let data_a: &'static (&'static Cross, &'static std::sync::Barrier) = Box::leak(Box::new((cross_a, shared)));
+            let data_b: &'static (&'static Cross, &'static std::sync::Barrier) = Box::leak(Box::new((cross_b, shared)));
+            for (view, data) in [(&view_a, data_a), (&view_b, data_b)] {
+                let mut inner = view.lock().unwrap();
+                inner.data_callback = Some(cross_unsubscribe);
+                inner.user_data = data as *const _ as usize;
+            }
+            assert!(
+                both_finish(move || deliver_data(&view_a, b"a"), move || deliver_data(&view_b, b"b")),
+                "A's callback unsubscribing B while B's unsubscribes A deadlocked"
+            );
+            assert!(!unsafe { moq_is_subscribed(sub_a) } && !unsafe { moq_is_subscribed(sub_b) });
+            unsafe { moq_subscriber_destroy(sub_a); moq_subscriber_destroy(sub_b); }
+        }
+
+        #[test]
+        fn test_data_callback_disconnecting_while_session_end_callback_destroys_it_does_not_deadlock() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, view) = subscriber_with(&counter, false);
+            let client = moq_client_create();
+            let cross: &'static Cross = Box::leak(Box::new(Cross {
+                other: std::sync::atomic::AtomicPtr::new(subscriber),
+                client: std::sync::atomic::AtomicPtr::new(client),
+                both_running: std::sync::Barrier::new(2),
+            }));
+            // Data callback: disconnects the client (waits for connection callbacks).
+            unsafe extern "C" fn disconnect_from_data(user_data: *mut std::ffi::c_void, _data: *const u8, _len: usize) {
+                let cross = &*(user_data as *const Cross);
+                cross.both_running.wait();
+                let result = moq_disconnect(cross.client.load(Ordering::SeqCst));
+                if !result.message.is_null() {
+                    moq_free_str(result.message);
+                }
+            }
+            // Session-end callback: destroys the subscriber (waits for data callbacks).
+            unsafe extern "C" fn destroy_from_session_end(user_data: *mut std::ffi::c_void, state: MoqConnectionState) {
+                if state == MoqConnectionState::MoqStateFailed {
+                    let cross = &*(user_data as *const Cross);
+                    cross.both_running.wait();
+                    moq_subscriber_destroy(cross.other.load(Ordering::SeqCst));
+                }
+            }
+            {
+                let mut inner = view.lock().unwrap();
+                inner.data_callback = Some(disconnect_from_data);
+                inner.user_data = cross as *const Cross as usize;
+            }
+            let (client_inner, gate, generation) = unsafe {
+                let mut inner = (*client).inner.lock().unwrap();
+                inner.connected = true;
+                inner.connection_callback = Some(destroy_from_session_end);
+                inner.connection_user_data = cross as *const Cross as usize;
+                inner.session_generation += 1;
+                let generation = inner.session_generation;
+                drop(inner);
+                ((*client).inner.clone(), (*client).callback_gate.clone(), generation)
+            };
+            assert!(
+                both_finish(
+                    move || deliver_data(&view, b"payload"),
+                    move || report_session_end(&client_inner, &gate, generation, MoqConnectionState::MoqStateFailed, "Session ended: test", &UrlSecrets::default()),
+                ),
+                "a data callback disconnecting while the session-end callback destroys its subscriber deadlocked"
+            );
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_reader_delivers_while_subscribed() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            deliver_data(&reader_view, b"payload");
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_no_data_callback_after_destroy() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            unsafe { moq_subscriber_destroy(subscriber); }
+            // A reader task that was waiting on the lock delivers after destroy returned.
+            deliver_data(&reader_view, b"payload");
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "data callback ran after destroy");
+        }
+
+        #[test]
+        fn test_no_data_callback_after_unsubscribe() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, false);
+            let result = unsafe { moq_unsubscribe(subscriber) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            deliver_data(&reader_view, b"payload");
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "data callback ran after unsubscribe");
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+
+        #[test]
+        fn test_no_catalog_callback_after_destroy() {
+            let counter = AtomicUsize::new(0);
+            let (subscriber, reader_view) = subscriber_with(&counter, true);
+            let namespace = TrackNamespace::from_utf8_path("test/ns");
+            deliver_catalog(&reader_view, CATALOG_JSON, &namespace, "catalog");
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "catalog JSON should parse");
+            unsafe { moq_subscriber_destroy(subscriber); }
+            deliver_catalog(&reader_view, CATALOG_JSON, &namespace, "catalog");
+            assert_eq!(counter.load(Ordering::SeqCst), 1, "catalog callback ran after destroy");
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Draft 18 Subscription Keep-Alive Tests
+     * ─────────────────────────────────────────────── */
+
+    #[cfg(feature = "with_moq_draft18")]
+    mod resubscribe {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        fn last_error_string() -> String {
+            let ptr = moq_last_error();
+            if ptr.is_null() {
+                return String::new();
+            }
+            unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() }
+        }
+
+        fn idle_subscriber() -> (*mut MoqSubscriber, Arc<Mutex<SubscriberInner>>) {
+            let inner = Arc::new(Mutex::new(SubscriberInner {
+                namespace: TrackNamespace::from_utf8_path("test/ns"),
+                track_name: "primary".to_string(),
+                data_callback: None,
+                catalog_callback: None,
+                user_data: 0,
+                track: None,
+                reader_task: None,
+                subscribe_task: None,
+                subscribed: true,
+                callback_gate: Arc::new(CallbackGate::default()),
+                active: false,
+                inactive_reason: None,
+                #[cfg(feature = "with_moq_draft18")]
+                registration: None,
+            }));
+            (Box::into_raw(Box::new(MoqSubscriber { inner: inner.clone() })), inner)
+        }
+
+        #[test]
+        fn test_announce_refusal_names_the_relays_code() {
+            let text = describe_announce_refusal(&serve::ServeError::Closed(0x1));
+            assert!(text.contains("UNAUTHORIZED (0x1)"), "{}", text);
+            let text = describe_announce_refusal(&serve::ServeError::Closed(0x20));
+            assert!(text.contains("UNINTERESTED (0x20)"), "{}", text);
+            let text = describe_announce_refusal(&serve::ServeError::Closed(0x77));
+            assert!(text.contains("unknown code (0x77)"), "{}", text);
+        }
+
+        const REFUSAL: &str = "Relay refused the namespace: UNINTERESTED (0x20); this connection may not be allowed to publish";
+
+        /// A connected client with one announced namespace whose status is returned.
+        /// The TracksReader is returned to keep the namespace's tracks alive.
+        fn client_with_namespace(namespace: &str) -> (*mut MoqClient, NamespaceStatus, serve::TracksReader) {
+            let client = moq_client_create();
+            let ns = TrackNamespace::from_utf8_path(namespace);
+            let (writer, _request, reader) = serve::Tracks::new(ns.clone()).produce();
+            let status = NamespaceStatus::default();
+            let mut inner = unsafe { (*client).inner.lock().unwrap() };
+            inner.connected = true;
+            inner.announced_namespaces.insert(ns.clone(), writer);
+            inner.namespace_status.insert(ns, status.clone());
+            drop(inner);
+            (client, status, reader)
+        }
+
+        fn create_publisher(client: *mut MoqClient, namespace: &str) -> *mut MoqPublisher {
+            let ns = CString::new(namespace).unwrap();
+            let track = CString::new("primary").unwrap();
+            unsafe { moq_create_publisher_ex(client, ns.as_ptr(), track.as_ptr(), MoqDeliveryMode::MoqDeliveryStream) }
+        }
+
+        fn publish(publisher: *mut MoqPublisher) -> (MoqResultCode, String) {
+            let data = [1u8, 2, 3];
+            let result = unsafe { moq_publish_data(publisher, data.as_ptr(), data.len(), MoqDeliveryMode::MoqDeliveryStream) };
+            let message = if result.message.is_null() {
+                String::new()
+            } else {
+                let text = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+                unsafe { moq_free_str(result.message) };
+                text
+            };
+            (result.code, message)
+        }
+
+        fn wait_finished(task: &tokio::task::JoinHandle<()>) -> bool {
+            for _ in 0..200 {
+                if task.is_finished() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        #[test]
+        fn test_disconnect_ends_the_sessions_subscriptions_and_announces() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            let session = SessionShared::new();
+            unsafe { (*client).inner.lock().unwrap().session_shared = Some(session.clone()); }
+
+            // An active subscription parked in a wait that only the session's run loop would end.
+            let (subscriber, sub_inner) = idle_subscriber();
+            set_subscription_active(&sub_inner, true);
+            let subscription = RUNTIME.spawn(run_subscription(session.clone(), sub_inner.clone(), std::future::pending()));
+            // An announce still waiting for the relay's answer.
+            let status = NamespaceStatus::default();
+            let announce = RUNTIME.spawn(follow_announce(session, status.clone(), "test/ns".to_string(), std::future::pending()));
+            assert!(unsafe { moq_is_subscribed(subscriber) });
+
+            let result = unsafe { moq_disconnect(client) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+
+            assert!(wait_finished(&subscription), "subscription task still running after disconnect");
+            assert!(wait_finished(&announce), "announce task still running after disconnect");
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            assert_eq!(last_error_string(), "Subscription not active: session ended");
+            assert_eq!(namespace_problem(&status).as_deref(), Some("The session ended"));
+            unsafe { moq_subscriber_destroy(subscriber); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_publish_after_disconnect_fails() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            unsafe { (*client).inner.lock().unwrap().session_shared = Some(SessionShared::new()); }
+            let publisher = create_publisher(client, "test/ns");
+            assert!(!publisher.is_null());
+            assert_eq!(publish(publisher).0, MoqResultCode::MoqOk);
+            unsafe { moq_disconnect(client); }
+            // Immediately: does not depend on a background task having run.
+            let (code, message) = publish(publisher);
+            assert_eq!(code, MoqResultCode::MoqErrorNotConnected);
+            assert_eq!(message, "Not connected: the publisher's session has ended");
+            unsafe { moq_publisher_destroy(publisher); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_announce_listener_is_cleared_with_the_session() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            let listener = RUNTIME.spawn(std::future::pending::<()>());
+            let abort = listener.abort_handle();
+            unsafe { (*client).inner.lock().unwrap().announce_task = Some(listener); }
+            unsafe { moq_disconnect(client); }
+            assert!(unsafe { (*client).inner.lock().unwrap().announce_task.is_none() });
+            for _ in 0..200 {
+                if abort.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(abort.is_finished(), "announce listener still running after disconnect");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_announce_outcome_is_recorded_without_blocking_the_caller() {
+            // The relay never answers: starting to follow the announce returns at once.
+            let pending = NamespaceStatus::default();
+            let start = std::time::Instant::now();
+            let task = RUNTIME.spawn(follow_announce(SessionShared::new(), pending.clone(), "test/ns".to_string(), std::future::pending()));
+            assert!(start.elapsed() < Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(namespace_problem(&pending), None, "no answer is not a refusal");
+            task.abort();
+
+            // The relay refuses: the reason is recorded.
+            let refused = NamespaceStatus::default();
+            RUNTIME.block_on(follow_announce(SessionShared::new(), refused.clone(), "test/ns".to_string(), async { REFUSAL.to_string() }));
+            assert_eq!(namespace_problem(&refused).as_deref(), Some(REFUSAL));
+        }
+
+        #[test]
+        fn test_publish_while_the_answer_is_pending_succeeds() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            let publisher = create_publisher(client, "test/ns");
+            assert!(!publisher.is_null(), "{}", last_error_string());
+            assert_eq!(publish(publisher).0, MoqResultCode::MoqOk);
+            unsafe { moq_publisher_destroy(publisher); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_publish_after_refusal_fails_with_the_relays_reason() {
+            // The usual order: announce and create-publisher back to back, answer later.
+            let (client, status, _reader) = client_with_namespace("test/ns");
+            let publisher = create_publisher(client, "test/ns");
+            assert!(!publisher.is_null());
+            *status.lock().unwrap() = Some(REFUSAL.to_string());
+
+            let (code, message) = publish(publisher);
+            assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
+            assert_eq!(message, REFUSAL);
+            assert_eq!(last_error_string(), REFUSAL);
+            unsafe { moq_publisher_destroy(publisher); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_create_publisher_for_refused_namespace_fails_with_the_reason() {
+            let (client, status, _reader) = client_with_namespace("test/ns");
+            *status.lock().unwrap() = Some(REFUSAL.to_string());
+            let publisher = create_publisher(client, "test/ns");
+            assert!(publisher.is_null());
+            assert_eq!(last_error_string(), REFUSAL);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_refused_namespace_can_be_announced_again() {
+            let (client, status, _reader) = client_with_namespace("test/ns");
+            let ns = TrackNamespace::from_utf8_path("test/ns");
+            {
+                let mut inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(!forget_ended_namespace(&mut inner, &ns), "an accepted or pending namespace stays announced");
+                assert!(inner.announced_namespaces.contains_key(&ns));
+                *status.lock().unwrap() = Some(REFUSAL.to_string());
+                assert!(forget_ended_namespace(&mut inner, &ns));
+                assert!(!inner.announced_namespaces.contains_key(&ns));
+                assert!(!inner.namespace_status.contains_key(&ns));
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_second_subscriber_for_a_track_is_refused_until_the_first_lets_go() {
+            let session = SessionShared::new();
+            let ns = TrackNamespace::from_utf8_path("test/ns");
+
+            let (first, first_inner) = idle_subscriber();
+            first_inner.lock().unwrap().registration = session.register_track(&ns, "primary");
+            assert!(first_inner.lock().unwrap().registration.is_some());
+            assert!(session.register_track(&ns, "primary").is_none(), "second subscriber for the same track");
+            assert!(session.register_track(&ns, "other").is_some(), "another track is independent");
+
+            // Unsubscribing the first frees the track at once.
+            let result = unsafe { moq_unsubscribe(first) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            let again = session.register_track(&ns, "primary");
+            assert!(again.is_some(), "track still claimed after moq_unsubscribe");
+
+            // So does destroying a subscriber.
+            let (second, second_inner) = idle_subscriber();
+            second_inner.lock().unwrap().registration = again;
+            unsafe { moq_subscriber_destroy(second); }
+            assert!(session.register_track(&ns, "primary").is_some(), "track still claimed after moq_subscriber_destroy");
+            unsafe { moq_subscriber_destroy(first); }
+        }
+
+        #[test]
+        fn test_subscribe_asks_for_objects_after_the_largest() {
+            let filter = subscribe_params().subscription_filter().unwrap();
+            assert_eq!(
+                filter,
+                Some(moq::message::SubscriptionFilter {
+                    filter_type: moq::message::FilterType::LargestObject,
+                    start_location: None,
+                    end_group_id: None,
+                })
+            );
+        }
+
+        #[test]
+        fn test_backoff_doubles_to_the_cap_and_resets() {
+            let mut backoff = Backoff::new();
+            let soon = Duration::from_secs(5);
+            let delays: Vec<u64> = (0..6).map(|_| backoff.next_delay(soon).as_millis() as u64).collect();
+            assert_eq!(delays, vec![250, 500, 1000, 2000, 2000, 2000]);
+            backoff.reset();
+            assert_eq!(backoff.next_delay(soon), Duration::from_millis(250));
+        }
+
+        #[test]
+        fn test_backoff_slows_down_for_a_long_wait() {
+            // Simulate a receiver waiting for a sender: follow the schedule on a virtual clock.
+            let mut backoff = Backoff::new();
+            let mut waited = Duration::ZERO;
+            let attempts_by = |limit: Duration, backoff: &mut Backoff, waited: &mut Duration| {
+                let mut attempts = 0u64;
+                while *waited < limit {
+                    *waited += backoff.next_delay(*waited);
+                    attempts += 1;
+                }
+                attempts
+            };
+            // First 2 minutes: fast, at most 2 s apart.
+            let first = attempts_by(Duration::from_secs(120), &mut backoff, &mut waited);
+            assert!((60..=64).contains(&first), "{}", first);
+            assert!(backoff.next_delay(Duration::from_secs(119)) <= Duration::from_secs(2));
+            // Up to 10 minutes: at most 5 s apart.
+            assert_eq!(resubscribe_cap(Duration::from_secs(120)), Duration::from_secs(5));
+            assert_eq!(resubscribe_cap(Duration::from_secs(599)), Duration::from_secs(5));
+            // After that: 10 s apart.
+            assert_eq!(resubscribe_cap(Duration::from_secs(600)), Duration::from_secs(10));
+            let _ = attempts_by(Duration::from_secs(620), &mut backoff, &mut waited);
+            assert_eq!(backoff.next_delay(waited), Duration::from_secs(10));
+
+            // Request IDs used by one track waiting 24 hours: a tenth of the session's 65,536 with 3 tracks.
+            let mut backoff = Backoff::new();
+            let mut waited = Duration::ZERO;
+            let day = attempts_by(Duration::from_secs(24 * 3600), &mut backoff, &mut waited);
+            assert!((8700..=8800).contains(&day), "{}", day);
+            assert!(3 * day < 65536 / 2);
+
+            // After a reset (the subscription was active) it is fast again.
+            backoff.reset();
+            assert_eq!(backoff.next_delay(Duration::ZERO), Duration::from_millis(250));
+        }
+
+        #[test]
+        fn test_session_close_by_the_relay_is_named() {
+            assert_eq!(
+                describe_session_close(7, "session protocol error"),
+                "relay closed the session: TOO_MANY_REQUESTS (code 7) session protocol error; \
+                 this session has used up its request IDs, connect again"
+            );
+            assert_eq!(
+                describe_session_close(3, "scope resolution failed"),
+                "relay closed the session: PROTOCOL_VIOLATION (code 3) scope resolution failed"
+            );
+            assert_eq!(describe_session_close(99, ""), "relay closed the session: code 99");
+        }
+
+        #[test]
+        fn test_refused_subscription_is_retried_until_accepted() {
+            // Refused twice (no publisher yet), then accepted; the session then ends.
+            let attempts = AtomicUsize::new(0);
+            let alive = AtomicBool::new(true);
+            let reasons: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let start = std::time::Instant::now();
+            RUNTIME.block_on(keep_subscribed(
+                || {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 2 {
+                        alive.store(false, Ordering::SeqCst);
+                    }
+                    async move {
+                        if n < 2 {
+                            AttemptEnd::Refused("not found".to_string())
+                        } else {
+                            AttemptEnd::Ended("publisher ended the track".to_string())
+                        }
+                    }
+                },
+                || alive.load(Ordering::SeqCst),
+                |reason| reasons.lock().unwrap().push(reason),
+            ));
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                *reasons.lock().unwrap(),
+                vec!["not found", "not found", "publisher ended the track"]
+            );
+            // Waited 250 ms and 500 ms between the attempts, not a busy loop.
+            assert!(start.elapsed() >= Duration::from_millis(750), "{:?}", start.elapsed());
+        }
+
+        #[test]
+        fn test_abort_stops_retrying() {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counter = attempts.clone();
+            let task = RUNTIME.spawn(async move {
+                keep_subscribed(
+                    || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        async { AttemptEnd::Refused("not found".to_string()) }
+                    },
+                    || true,
+                    |_| {},
+                )
+                .await;
+            });
+            // Wait for a retry to happen, however slow the machine, then abort.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while attempts.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(attempts.load(Ordering::SeqCst) >= 2, "no retry happened");
+            task.abort();
+            // Once the task has finished it cannot attempt again.
+            assert!(wait_finished(&task), "the retry loop did not stop when aborted");
+            let at_abort = attempts.load(Ordering::SeqCst);
+            // Longer than the next delay (500 ms) would have been.
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(attempts.load(Ordering::SeqCst), at_abort, "retried after abort");
+        }
+
+        #[test]
+        fn test_is_subscribed_reports_relay_state_and_reason() {
+            let (subscriber, inner) = idle_subscriber();
+            assert!(!unsafe { moq_is_subscribed(subscriber) }, "not accepted yet");
+            assert_eq!(last_error_string(), "Subscription not active: waiting for the relay's answer");
+
+            inner.lock().unwrap().inactive_reason = Some("relay refused the subscription: not found".to_string());
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            assert_eq!(last_error_string(), "Subscription not active: relay refused the subscription: not found");
+
+            set_subscription_active(&inner, true);
+            assert!(unsafe { moq_is_subscribed(subscriber) });
+
+            let result = unsafe { moq_unsubscribe(subscriber) };
+            assert_eq!(result.code, MoqResultCode::MoqOk);
+            assert!(!unsafe { moq_is_subscribed(subscriber) });
+            unsafe { moq_subscriber_destroy(subscriber); }
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Draft 18 Specific Tests
+     * ─────────────────────────────────────────────── */
+
+    #[cfg(feature = "with_moq_draft18")]
+    mod draft18 {
+        use super::*;
+
+        fn last_error_string() -> String {
+            let ptr = moq_last_error();
+            if ptr.is_null() {
+                return String::new();
+            }
+            unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() }
+        }
+
+        fn take_message(result: MoqResult) -> String {
+            if result.message.is_null() {
+                return String::new();
+            }
+            let message = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+            unsafe { moq_free_str(result.message); }
+            message
+        }
+
+        #[test]
+        fn test_version_names_draft_18() {
+            let version = unsafe { CStr::from_ptr(moq_version()).to_string_lossy().to_string() };
+            assert_eq!(version, "moq_ffi 0.1.0 (IETF Draft 18)");
+        }
+
+        #[test]
+        fn test_url_for_log_keeps_only_scheme_host_and_port() {
+            let url = url::Url::parse("https://relay.example.com/SECRET-TOKEN?key=SECRET-QUERY").unwrap();
+            assert_eq!(url_for_log(&url), "https://relay.example.com:443");
+
+            let url = url::Url::parse("https://127.0.0.1:4443/SECRET-TOKEN").unwrap();
+            assert_eq!(url_for_log(&url), "https://127.0.0.1:4443");
+        }
+
+        #[test]
+        fn test_invalid_scheme_error_does_not_echo_url() {
+            let client = moq_client_create();
+            let url = CString::new("http://relay.example.com/SECRET-TOKEN").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument);
+            let message = take_message(result);
+            assert!(!message.contains("SECRET-TOKEN"), "result message leaks URL: {}", message);
+            let last_error = last_error_string();
+            assert!(!last_error.contains("SECRET-TOKEN"), "last error leaks URL: {}", last_error);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_connect_rejects_unusable_path_without_dialing() {
+            // draft-18 sessions refuse connection paths with empty segments or
+            // percent-encoding (url::Url already removes dot segments).
+            // Port 9 (discard) on loopback: a dial attempt would not answer quickly.
+            for bad in ["https://127.0.0.1:9/a//b", "https://127.0.0.1:9/a%2Fb"] {
+                let client = moq_client_create();
+                let url = CString::new(bad).unwrap();
+                let start = std::time::Instant::now();
+                let result = unsafe { moq_connect(client, url.as_ptr(), None, std::ptr::null_mut()) };
+                assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument, "{}", bad);
+                assert!(start.elapsed().as_secs() < 2, "{} should fail before dialing", bad);
+                let message = take_message(result);
+                assert!(message.to_lowercase().contains("path"), "{}: {}", bad, message);
+                unsafe { moq_client_destroy(client); }
+            }
+        }
+
+        unsafe extern "C" fn count_state(user_data: *mut std::ffi::c_void, _state: MoqConnectionState) {
+            let counter = &*(user_data as *const std::sync::atomic::AtomicUsize);
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[test]
+        fn test_rejected_path_leaves_no_callback_or_url_behind() {
+            // The path is checked before the callback, user_data and URL are stored,
+            // so neither the connect nor a later disconnect calls the callback.
+            let counter = std::sync::atomic::AtomicUsize::new(0);
+            let user_data = &counter as *const _ as *mut std::ffi::c_void;
+            let client = moq_client_create();
+            let url = CString::new("https://127.0.0.1:9/a//SECRET-TOKEN").unwrap();
+            let result = unsafe { moq_connect(client, url.as_ptr(), Some(count_state), user_data) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument);
+            take_message(result);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0, "callback fired on rejected path");
+            {
+                let inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(inner.url.is_none(), "rejected URL kept in client state");
+                assert!(inner.connection_callback.is_none());
+            }
+            let result = unsafe { moq_disconnect(client) };
+            take_message(result);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0, "disconnect called a stale callback");
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_datagram_header_len_is_worst_case() {
+            // type (1) + Track Alias (9) + Group ID 0 (1) + Object ID (9) + priority (1)
+            assert_eq!(moq_datagram_header_len(), 21);
+        }
+
+        #[test]
+        fn test_datagram_payload_limit() {
+            let header = moq_datagram_header_len();
+            let max = 1100;
+            assert!(check_datagram_payload(0, Some(max)).is_ok());
+            assert!(check_datagram_payload(max - header, Some(max)).is_ok());
+
+            let err = check_datagram_payload(max - header + 1, Some(max)).unwrap_err();
+            assert!(err.contains(&(max - header + 1).to_string()), "{}", err);
+            assert!(err.contains(&(max - header).to_string()), "{}", err);
+
+            // A connection that allows more is still capped at what every path carries.
+            let portable = PORTABLE_WT_DATAGRAM_SIZE - header;
+            assert_eq!(portable, 1127);
+            assert!(check_datagram_payload(portable, Some(1400)).is_ok());
+            let err = check_datagram_payload(portable + 1, Some(1400)).unwrap_err();
+            assert!(err.contains("1127"), "{}", err);
+
+            let err = check_datagram_payload(10, None).unwrap_err();
+            assert!(err.to_lowercase().contains("datagram"), "{}", err);
+        }
+
+        #[test]
+        fn test_announce_rejects_namespace_with_empty_field() {
+            let client = moq_client_create();
+            for bad in ["", "/mocap", "mocap//default", "mocap/"] {
+                let namespace = CString::new(bad).unwrap();
+                let result = unsafe { moq_announce_namespace(client, namespace.as_ptr()) };
+                assert_eq!(result.code, MoqResultCode::MoqErrorInvalidArgument, "namespace {:?}", bad);
+                take_message(result);
+            }
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_announce_accepts_valid_namespace_shape() {
+            // A well-formed namespace still reaches the connection check.
+            let client = moq_client_create();
+            let namespace = CString::new("mocap/default").unwrap();
+            let result = unsafe { moq_announce_namespace(client, namespace.as_ptr()) };
+            assert_eq!(result.code, MoqResultCode::MoqErrorNotConnected);
+            take_message(result);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_publisher_and_subscriber_reject_invalid_names() {
+            let client = moq_client_create();
+            let bad_namespace = CString::new("mocap//default").unwrap();
+            let track = CString::new("primary").unwrap();
+
+            let publisher = unsafe {
+                moq_create_publisher_ex(client, bad_namespace.as_ptr(), track.as_ptr(), MoqDeliveryMode::MoqDeliveryStream)
+            };
+            assert!(publisher.is_null());
+            assert!(last_error_string().contains("namespace"), "{}", last_error_string());
+
+            let subscriber = unsafe {
+                moq_subscribe(client, bad_namespace.as_ptr(), track.as_ptr(), None, std::ptr::null_mut())
+            };
+            assert!(subscriber.is_null());
+            assert!(last_error_string().contains("namespace"), "{}", last_error_string());
+
+            // Full Track Name (namespace + track name) is limited to 4096 bytes.
+            let namespace = CString::new("mocap/default").unwrap();
+            let long_track = CString::new("t".repeat(4096)).unwrap();
+            let subscriber = unsafe {
+                moq_subscribe(client, namespace.as_ptr(), long_track.as_ptr(), None, std::ptr::null_mut())
+            };
+            assert!(subscriber.is_null());
+            assert!(last_error_string().contains("4096"), "{}", last_error_string());
+
             unsafe { moq_client_destroy(client); }
         }
     }

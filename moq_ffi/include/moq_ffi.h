@@ -153,6 +153,90 @@ typedef struct {
 typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, size_t track_count);
 
 /* ───────────────────────────────────────────────
+ * Threading and blocking
+ * ───────────────────────────────────────────────
+ *
+ * Every function may be called from any thread. Handles are internally
+ * locked; a handle must not be used after its destroy call has started.
+ *
+ * Calls that never wait for the network or the relay, and may be made from
+ * a frame, UI or real-time thread:
+ *   moq_init, moq_client_create, moq_announce_namespace,
+ *   moq_create_publisher, moq_create_publisher_ex, moq_publisher_destroy,
+ *   moq_publish_data, moq_subscribe, moq_subscribe_catalog,
+ *   moq_is_connected, moq_is_subscribed,
+ *   moq_free_str, moq_version, moq_last_error.
+ *   They take short internal locks and start background work. Against a
+ *   relay that had stopped answering, each returned in about 0.1 ms or less
+ *   (the slowest of 60,000 publishes took 1.3 ms).
+ *   moq_publish_data copies the payload and returns: the session sends it
+ *   in the background, and when the relay is slow the transport drops what a
+ *   lagging subscription cannot take instead of making the caller wait.
+ *
+ * Calls that can wait for one of your callbacks, and for nothing else:
+ *   moq_unsubscribe, moq_subscriber_destroy
+ *     wait while that subscriber's data (or catalog) callback is running on
+ *     a library thread: at most the duration of one callback invocation.
+ *     They do not wait for the relay to acknowledge the unsubscribe.
+ *   moq_disconnect, moq_client_destroy, moq_subscribe_announces
+ *     wait while a connection or announce callback of that client is
+ *     running on another thread: at most the duration of one callback
+ *     invocation. Disconnect and destroy do not wait for the connection to
+ *     close: the close is sent in the background.
+ *     moq_disconnect also invokes the connection callback
+ *     (MOQ_STATE_DISCONNECTED) on the calling thread.
+ *   Keep callbacks short (hand the work to your own thread or queue) and
+ *   these calls are safe on a frame thread too.
+ *   Exception: when one of these is called from inside any library callback
+ *   it does not wait (two callbacks waiting for each other would never
+ *   finish). The callback it concerns is still never invoked again, but an
+ *   invocation already running on another thread may still be finishing
+ *   when the call returns; do not free what that callback uses until it is
+ *   known to have returned, or make the call from your own thread instead.
+ *   In particular, moq_disconnect called from inside a callback may run its
+ *   MOQ_STATE_DISCONNECTED callback at the same time as another connection
+ *   callback of the same client that is executing on another thread.
+ *
+ * The one call that waits for the network:
+ *   moq_connect blocks until the session is established or has failed, at
+ *     most 30 seconds. Call it from a background thread. Before reporting
+ *     MOQ_STATE_CONNECTING and MOQ_STATE_CONNECTED it also waits for a
+ *     connection callback of the same client that is still running on
+ *     another thread. A moq_disconnect from another thread (not from inside
+ *     a callback) is never followed by a callback of the attempt it ended.
+ *
+ * Callback threads:
+ *   Connection callback: MOQ_STATE_CONNECTING, and MOQ_STATE_CONNECTED or
+ *     MOQ_STATE_FAILED for the attempt, on the thread that called
+ *     moq_connect; MOQ_STATE_DISCONNECTED from moq_disconnect on the thread
+ *     that called it; the end of a session that ended on its own
+ *     (MOQ_STATE_FAILED or MOQ_STATE_DISCONNECTED) on a library thread, up
+ *     to 0.5 s after the session ended.
+ *   Data, catalog and announce callbacks: on library worker threads. The
+ *     callbacks of one subscriber never run concurrently; different
+ *     subscribers' callbacks may.
+ *
+ * Inside a callback:
+ *   - No internal lock is held while a callback runs. Every function may be
+ *     called, on any handle, with these exceptions:
+ *   - moq_connect must not be called from a data, catalog or announce
+ *     callback, nor from the MOQ_STATE_CONNECTED callback: it returns
+ *     MOQ_ERROR_UNSUPPORTED there. The callback for a session that ended on
+ *     its own may call moq_connect to reconnect; while it runs,
+ *     moq_disconnect and moq_client_destroy from other threads wait for it
+ *     (a reconnect inside the callback holds them for up to 30 seconds).
+ *   - A connection callback must not destroy the client it is being called
+ *     for.
+ *   - A data or catalog callback may unsubscribe or destroy its own
+ *     subscriber or any other, and may call moq_disconnect.
+ *   - After moq_unsubscribe or moq_subscriber_destroy has returned to a
+ *     thread that is not inside a library callback, that subscriber's
+ *     callback is not running and will not run again. After moq_disconnect
+ *     or moq_client_destroy has returned to such a thread, no connection
+ *     callback is running, and none will run for the ended session.
+ */
+
+/* ───────────────────────────────────────────────
  * Initialization
  * ─────────────────────────────────────────────── */
 
@@ -203,9 +287,9 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  * Connect to a MoQ relay server
  * 
  * Supported URL schemes:
- * - https:// - WebTransport over QUIC (Draft 07 and Draft 14)
+ * - https:// - WebTransport over QUIC (Draft 07, Draft 14 and Draft 18)
  * 
- * Future enhancements (Draft 14):
+ * Future enhancements:
  * - quic:// - Raw QUIC connection (planned)
  * 
  * @param client Client handle
@@ -214,8 +298,50 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  * @param user_data User context pointer passed to callbacks
  * @return Result of the connection attempt
  * 
- * @note Draft 07 (CloudFlare): WebTransport only
- * @note Draft 14 (Latest): WebTransport (raw QUIC planned for future release)
+ * @note One session per client. On a client that is connected, or on which
+ *       another moq_connect() is still running, the call returns
+ *       MOQ_ERROR_INTERNAL ("Client is already connected or connecting; call
+ *       moq_disconnect first") without invoking the callback or changing
+ *       anything. After a failed attempt, or after the session ended, the
+ *       same client may connect again.
+ * @note moq_disconnect() or moq_client_destroy() from another thread during
+ *       an attempt is allowed and cancels it at once: moq_connect() returns
+ *       MOQ_ERROR_CONNECTION_FAILED "Connect cancelled by moq_disconnect"
+ *       without a further callback (after moq_disconnect(),
+ *       MOQ_STATE_DISCONNECTED was the last one), and nothing of the attempt
+ *       remains. After moq_disconnect() the client can connect again
+ *       immediately, even before the cancelled call has returned.
+ * @note An invalid URL is rejected before the callback is stored or invoked.
+ * @note The build's draft must match the relay's; moq_version() names it.
+ * @note connection_callback: CONNECTING, then CONNECTED or FAILED, run on the
+ *       calling thread. If an established session later ends on its own (relay
+ *       closed it, network lost, token expired) the callback receives
+ *       MOQ_STATE_FAILED (session error) or MOQ_STATE_DISCONNECTED (clean close)
+ *       on a library thread, and moq_is_connected() returns false; call
+ *       moq_connect() again to reconnect (allowed from inside the callback).
+ *       Inside that callback, and only there, moq_last_error() returns why the
+ *       session ended, as "Session ended: <transport or relay error>", e.g. the
+ *       close code and reason the relay gave. A relay may accept the connection
+ *       and then end the session because the token in the URL path is missing,
+ *       wrong or expired: that arrives as CONNECTED followed by FAILED, and the
+ *       reason is the only way to tell it from a network loss. The text, like
+ *       the text of a failed connect, has the URL's path, each path segment,
+ *       query string and values and userinfo replaced by "<redacted>" (parts
+ *       shorter than 4 characters are left as they are). moq_disconnect() reports
+ *       MOQ_STATE_DISCONNECTED once and suppresses any later session-end report.
+ *       Callbacks run without internal locks held and may call into the library;
+ *       moq_disconnect() and moq_client_destroy() called from another thread wait
+ *       for a running callback to return, so a callback must not wait on a thread
+ *       that is calling them.
+ * @note Draft 07 (with_moq_draft07): WebTransport only
+ * @note Draft 14 (with_moq): WebTransport (raw QUIC planned for future release)
+ * @note Draft 18 (with_moq_draft18, Cloudflare's hosted relay): WebTransport only.
+ *       The URL path is sent unchanged in the WebTransport CONNECT request, so a
+ *       relay connection token may be carried there
+ *       (e.g. "https://relay.example.com/<TOKEN>"). Logs and error messages name
+ *       only scheme, host and port. A path longer than 1024 bytes, or with
+ *       empty segments or percent-encoded characters, is rejected with
+ *       MOQ_ERROR_INVALID_ARGUMENT.
  */
 MOQ_API MoqResult moq_connect(
     MoqClient* client,
@@ -228,6 +354,17 @@ MOQ_API MoqResult moq_connect(
  * Disconnect from the MoQ relay
  * @param client Client handle
  * @return Result of the disconnection
+ *
+ * @note Draft 18: closes the WebTransport session (code 0). The close is sent
+ *       in the background; the call does not wait for the relay. Everything
+ *       that belonged to the session stops with it: its subscribers report
+ *       moq_is_subscribed() false ("session ended") and receive no more
+ *       data, its publishers fail with MOQ_ERROR_NOT_CONNECTED, its
+ *       announced namespaces and announce listener are forgotten. Those
+ *       handles still have to be destroyed. moq_client_destroy() does the
+ *       same without the MOQ_STATE_DISCONNECTED callback.
+ * @note Draft 07 and Draft 14: the session's task is aborted and the handles
+ *       are dropped, which ends the connection once nothing else holds it.
  */
 MOQ_API MoqResult moq_disconnect(MoqClient* client);
 
@@ -247,6 +384,34 @@ MOQ_API bool moq_is_connected(const MoqClient* client);
  * @param client Client handle
  * @param namespace_str Namespace to announce
  * @return Result of the announcement
+ *
+ * @note The call never waits for the relay and may be made from any thread,
+ *       including a frame thread and callbacks: it checks its arguments,
+ *       hands the request to the session and returns MOQ_OK. MOQ_OK therefore
+ *       means "request started", not "relay accepted".
+ * @note Draft 18: the relay's answer is followed in the background. If the
+ *       relay refuses the namespace (for example a connection with a
+ *       subscribe-only token: moq-relay-ietf answers UNINTERESTED), or ends it
+ *       later, the reason is kept with the namespace and reported by the next
+ *       calls that use it:
+ *       - moq_create_publisher_ex() returns NULL, and moq_last_error() gives
+ *         e.g. "Relay refused the namespace: UNINTERESTED (0x20); this
+ *         connection may not be allowed to publish";
+ *       - moq_publish_data() on a publisher created before the answer arrived
+ *         returns MOQ_ERROR_CONNECTION_FAILED with the same text.
+ *       The session stays connected. Calling moq_announce_namespace() again
+ *       for such a namespace clears the reason and sends a new request;
+ *       publishers created before must be destroyed and created again.
+ *       Announcing a namespace that is pending or accepted fails with
+ *       MOQ_ERROR_INTERNAL "Namespace already announced", as before.
+ * @note Draft 07 and Draft 14: a refusal by the relay is not reported, and
+ *       publishing then fails with "Failed to create subgroup: cancelled ...".
+ * @note Draft 18: the announcement is sent as PUBLISH_NAMESPACE. Namespaces
+ *       with an empty field (e.g. "", "a//b", "/a", "a/") are rejected with
+ *       MOQ_ERROR_INVALID_ARGUMENT; at most 32 fields. The same rules apply
+ *       to the namespace of moq_create_publisher_ex() and moq_subscribe(),
+ *       which also reject a namespace plus track name longer than 4096 bytes
+ *       (they return NULL; see moq_last_error()).
  */
 MOQ_API MoqResult moq_announce_namespace(MoqClient* client, const char* namespace_str);
 
@@ -271,6 +436,12 @@ MOQ_API MoqPublisher* moq_create_publisher(
  * @param track_name Name of the track
  * @param delivery_mode Delivery mode (datagram or stream)
  * @return Handle to the publisher or NULL on failure
+ *
+ * @note Never waits for the relay. It may be called straight after
+ *       moq_announce_namespace(), before the relay has answered the announce.
+ *       Draft 18: if the relay has already refused or ended the namespace it
+ *       returns NULL and moq_last_error() gives the relay's reason; if that
+ *       answer arrives later, moq_publish_data() reports it.
  */
 MOQ_API MoqPublisher* moq_create_publisher_ex(
     MoqClient* client,
@@ -292,6 +463,33 @@ MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
  * @param data_len Length of data
  * @param delivery_mode Delivery mode (datagram or stream)
  * @return Result of the publish operation
+ *
+ * @note Never waits for the relay or the network: the payload is copied into
+ *       the track and sent by the session in the background. A relay that is
+ *       slow does not slow this call down. A payload is delivered to the
+ *       subscriptions that exist when it is sent; it is not kept for
+ *       subscribers that arrive later. This includes payloads published
+ *       between moq_announce_namespace() and the relay's acceptance: they
+ *       return MOQ_OK and reach nobody, because no subscription can exist yet.
+ * @note Draft 18: when the relay refused or ended the publisher's namespace,
+ *       returns MOQ_ERROR_CONNECTION_FAILED with the relay's reason
+ *       ("Relay refused the namespace: ..." or "The namespace ended: ...").
+ *       The session itself may still be connected; check moq_is_connected().
+ *       After moq_disconnect(), or once the publisher's session has ended, it
+ *       returns MOQ_ERROR_NOT_CONNECTED ("Not connected: the publisher's
+ *       session has ended"); a publisher does not outlive its session, so
+ *       destroy it and create a new one after connecting again.
+ * @note Datagram mode: each payload must fit in one QUIC datagram, minus the
+ *       MoQ datagram header. Draft 18: a larger payload is refused with
+ *       MOQ_ERROR_INVALID_ARGUMENT (message and moq_last_error() give the size
+ *       and the limit) and the track keeps working. The limit is 1127 bytes,
+ *       what every QUIC path carries after QUIC, WebTransport and MoQ headers,
+ *       or less if the connection to the relay allows less. It is not raised
+ *       when the connection allows more, because the relay's connections to
+ *       subscribers may not, and one oversized datagram ends the track for a
+ *       subscriber. Larger payloads need stream mode. Draft 07 and
+ *       Draft 14 builds do not check: an oversized payload returns MOQ_OK but
+ *       ends delivery of the track to its subscribers.
  */
 MOQ_API MoqResult moq_publish_data(
     MoqPublisher* publisher,
@@ -312,6 +510,54 @@ MOQ_API MoqResult moq_publish_data(
  * @param data_callback Callback for received data
  * @param user_data User context pointer passed to callbacks
  * @return Handle to the subscriber or NULL on failure
+ *
+ * @note The call returns before the relay has answered; a non-NULL handle
+ *       does not mean the relay accepted the subscription.
+ * @note Draft 18: the library keeps the subscription alive. If the relay
+ *       refuses it (for example because nothing publishes the track yet) or
+ *       it ends (the publisher stopped, restarted or was replaced), the
+ *       library subscribes again by itself: after 250 ms, then 500 ms, 1 s and
+ *       every 2 s; every 5 s once it has waited 2 minutes and every 10 s once
+ *       it has waited 10 minutes; until the relay accepts, or until
+ *       moq_unsubscribe(), moq_subscriber_destroy() or the end of the session.
+ *       A receiver may therefore be started before its sender, and picks a
+ *       sender that restarts up again: within 2 s of the track being published
+ *       if it waited less than 2 minutes, within 10 s at worst. After a
+ *       subscription was active for 10 s the schedule starts over.
+ *       Each attempt uses one of the session's request IDs, which all
+ *       subscribes and announces of a session share; a moq-rs relay ends a
+ *       session that has used 65,536. Tracks that wait for hours use 6 a
+ *       minute each: 3 waiting tracks last about 60 hours, 10 about 18 hours.
+ *       The session then ends with MOQ_STATE_FAILED and the reason "relay
+ *       closed the session: TOO_MANY_REQUESTS ..."; connect again.
+ *       moq_is_subscribed() tells whether the subscription is active now.
+ *       Data arrives only while it is active, in publish order within each
+ *       active period. Every SUBSCRIBE carries the Largest Object filter
+ *       ("start after the largest object you have"), so a new period starts
+ *       with what the relay receives after it accepted the subscription, and
+ *       objects published while the subscription was not active are not
+ *       delivered later. What is not guaranteed:
+ *       - When a subscription is the first to reach a publisher (the relay
+ *         had no content of the track yet), the few objects the publisher
+ *         still holds are delivered too, in order, before the live ones: on
+ *         a local moq-relay-ietf, 7 stream objects (140 ms at 50 Hz) or the
+ *         one latest datagram, published just before the subscription.
+ *       - No object was delivered twice across unsubscribe/resubscribe or
+ *         the library's own resubscribes in tests against moq-relay-ietf
+ *         (stream and datagram), but the protocol does not promise it, and
+ *         object numbers start again when a sender restarts. A receiver that
+ *         cannot tolerate a repeated or stale object must check for it in
+ *         its own payload.
+ *       The subscriber does not outlive its session: after the connection
+ *       callback reported FAILED or DISCONNECTED, destroy it, and subscribe
+ *       again after moq_connect().
+ *       A client can have one subscriber per namespace and track: a second
+ *       moq_subscribe() or moq_subscribe_catalog() for the same track
+ *       returns NULL (moq_last_error(): "Already subscribed to ..."). After
+ *       moq_unsubscribe() or moq_subscriber_destroy() of the first has
+ *       returned, the track can be subscribed to again at once.
+ * @note Draft 07 and Draft 14: one attempt only. If the relay refuses it,
+ *       no data arrives and nothing reports it.
  */
 MOQ_API MoqSubscriber* moq_subscribe(
     MoqClient* client,
@@ -331,12 +577,18 @@ MOQ_API void moq_subscriber_destroy(MoqSubscriber* subscriber);
  * Unsubscribe from a track without destroying the subscriber handle
  * 
  * This function stops receiving data from the track by:
- * - Aborting the reader task (stops processing incoming data)
- * - Dropping the track reader (signals to the relay)
+ * - Stopping the reader (no more incoming data is processed)
+ * - Ending the subscription at the relay, and (Draft 18) the library's
+ *   attempts to renew it; moq_subscriber_destroy() does the same.
+ *   On the wire moq-transport writes an UNSUBSCRIBE message on the
+ *   subscription's own request stream and then finishes that stream
+ *   (Draft 18), or sends UNSUBSCRIBE on the control stream (Draft 07/14).
  * - Marking the subscriber as unsubscribed
  * 
  * After calling this function:
- * - No more data callbacks will be invoked
+ * - No more data callbacks will be invoked, and none is still running
+ *   (unless the call was made from inside a library callback; see
+ *   "Threading and blocking")
  * - moq_is_subscribed() will return false
  * - The subscriber handle remains valid but inactive
  * - Call moq_subscriber_destroy() to free the handle
@@ -373,6 +625,16 @@ MOQ_API MoqResult moq_unsubscribe(MoqSubscriber* subscriber);
  * @param subscriber Subscriber handle
  * @return true if actively subscribed, false if null/unsubscribed/error
  * 
+ * @note Draft 18: true only while the relay has accepted the subscription and
+ *       not ended it. It is false straight after moq_subscribe() until the
+ *       relay answers (normally a few tens of milliseconds), false while the
+ *       track is not being published, and false after the session ended. When
+ *       it returns false for a subscriber that was not unsubscribed,
+ *       moq_last_error() on the same thread gives the latest reason, as
+ *       "Subscription not active: <reason>" (the relay's refusal, the
+ *       publisher's end-of-track code, or "session ended").
+ * @note Draft 07 and Draft 14: true from moq_subscribe() until
+ *       moq_unsubscribe(), whatever the relay answered.
  * @note Thread-safe
  * @note Available since: v0.2.0
  */
@@ -504,6 +766,29 @@ MOQ_API const char* moq_version(void);
 /**
  * Get the last error message for the current thread
  * @return Error message string (do not free) or NULL if no error
+ *
+ * @note The value is only meaningful immediately after a call that failed
+ *       on the same thread. A later successful call does not clear it: it
+ *       keeps returning the last failure's text until another failure
+ *       replaces it. Check the failing call's own result first, then read
+ *       this. The returned pointer is valid until the next failure on this
+ *       thread.
+ * @note It is set, on the calling thread, when one of these fails:
+ *       moq_connect() (result code not MOQ_OK), moq_disconnect() (NULL
+ *       client), moq_announce_namespace() (result code not MOQ_OK),
+ *       moq_create_publisher() / moq_create_publisher_ex() (NULL returned),
+ *       moq_publish_data() (result code not MOQ_OK), moq_subscribe() /
+ *       moq_subscribe_catalog() (NULL returned), and, in the Draft 18 build,
+ *       moq_is_subscribed() (false for a subscriber that was not
+ *       unsubscribed: the reason the subscription is not active).
+ *       moq_unsubscribe() and moq_subscribe_announces() report errors only
+ *       through their result.
+ * @note It is also set on the library thread that reports the end of a
+ *       session, immediately before the connection callback is invoked with
+ *       MOQ_STATE_FAILED or MOQ_STATE_DISCONNECTED for a session that ended
+ *       on its own: inside that callback it returns "Session ended: ...".
+ * @note Connect-failure and session-end texts never contain the relay URL's
+ *       path, query or userinfo (see moq_connect()).
  */
 MOQ_API const char* moq_last_error(void);
 

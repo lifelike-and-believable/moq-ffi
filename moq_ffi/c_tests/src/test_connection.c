@@ -197,7 +197,7 @@ int main(void) {
     TEST_INIT();
 
     printf("Running connection tests...\n\n");
-    printf("Testing against Cloudflare relay: %s\n\n", CLOUDFLARE_RELAY_URL);
+    printf("Testing against relay: %s\n\n", test_relay_display());
 
     test_connect_null_client();
     test_connect_null_url();

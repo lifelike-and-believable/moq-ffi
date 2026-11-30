@@ -44,19 +44,20 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Build (Release, with_moq_draft07)
+      # --locked: Cargo.lock pins dependency versions that still build with Rust 1.87.0
+      - name: Build (Release, with_moq_draft18)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Run tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cd moq_ffi
-          cargo test --features with_moq_draft07
+          cargo test --locked --features with_moq_draft18
 
       - name: Package SDK (headers + libs + dll + pdb)
         shell: pwsh
@@ -114,15 +115,15 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Build (Release, with_moq_draft07)
+      - name: Build (Release, with_moq_draft18)
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Run tests
         run: |
           cd moq_ffi
-          cargo test --features with_moq_draft07
+          cargo test --locked --features with_moq_draft18
 
       - name: Package SDK (headers + libs)
         run: |
@@ -139,11 +140,16 @@ jobs:
           path: |
             artifacts/linux-x64/**
 
-  cloudflare-integration-tests:
-    name: Cloudflare Integration Tests
+  # Not released; built and tested so the older drafts keep compiling.
+  legacy-drafts:
+    name: Linux (GNU) ${{ matrix.feature }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [with_moq_draft07, with_moq]
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -171,11 +177,94 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Run Cloudflare integration tests
+      - name: Build
         run: |
           cd moq_ffi
-          cargo test --features with_moq_draft07 --test cloudflare_relay_integration -- --ignored --nocapture
-        continue-on-error: true
+          cargo build --release --locked --features ${{ matrix.feature }}
+
+      - name: Run tests
+        run: |
+          cd moq_ffi
+          cargo test --locked --features ${{ matrix.feature }}
+
+  # Live draft-18 relay tests (moq_ffi/tests/relay_integration_draft18.rs).
+  # They need the repository secret MOQ_FFI_TEST_RELAY_TOKEN (a Cloudflare
+  # publish+subscribe relay connection token); without it the job passes and
+  # says in its summary that the live tests were skipped. Not part of
+  # release-assets, so a live failure is visible without blocking a release.
+  cloudflare-integration-tests:
+    name: Live relay tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            rustflags: ''
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rustflags: -C target-feature=+crt-static
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      MOQ_FFI_TEST_RELAY_URL: https://draft-18.cloudflare.mediaoverquic.com
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Install Rust 1.87.0
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: 1.87.0
+          profile: minimal
+          target: ${{ matrix.target }}
+          override: true
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            moq_ffi
+
+      - name: Build live tests (with_moq_draft18)
+        shell: bash
+        run: |
+          cd moq_ffi
+          cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 --no-run
+
+      # The token is given only to the steps that need it, not to the
+      # third-party actions above.
+      - name: Check for the relay token
+        id: token
+        shell: bash
+        env:
+          MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
+        run: |
+          if [ -n "$MOQ_FFI_TEST_RELAY_TOKEN" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Report skipped live tests
+        if: steps.token.outputs.present != 'true'
+        shell: bash
+        run: |
+          echo "Live relay tests skipped: repository secret MOQ_FFI_TEST_RELAY_TOKEN is not set." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run live relay tests
+        if: steps.token.outputs.present == 'true'
+        shell: bash
+        env:
+          MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
+          # Optional subscribe-only token; its test skips when the secret is absent
+          MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN }}
+        run: |
+          cd moq_ffi
+          cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
 
   c-cpp-tests-linux:
     name: C/C++ Tests (Linux)
@@ -212,7 +301,7 @@ jobs:
       - name: Build MoQ FFI library
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Build C/C++ tests
         run: |
@@ -268,7 +357,7 @@ jobs:
         shell: pwsh
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Build C/C++ tests
         shell: pwsh
@@ -323,7 +412,7 @@ jobs:
       - name: Build MoQ FFI library
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07
+          cargo build --release --locked --features with_moq_draft18
 
       - name: Build C/C++ tests
         run: |
@@ -431,15 +520,15 @@ jobs:
           workspaces: |
             moq_ffi
 
-      - name: Build x86_64 (Release, with_moq_draft07)
+      - name: Build x86_64 (Release, with_moq_draft18)
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07 --target x86_64-apple-darwin
+          cargo build --release --locked --features with_moq_draft18 --target x86_64-apple-darwin
 
-      - name: Build aarch64 (Release, with_moq_draft07)
+      - name: Build aarch64 (Release, with_moq_draft18)
         run: |
           cd moq_ffi
-          cargo build --release --features with_moq_draft07 --target aarch64-apple-darwin
+          cargo build --release --locked --features with_moq_draft18 --target aarch64-apple-darwin
 
       - name: Create universal binary
         run: |

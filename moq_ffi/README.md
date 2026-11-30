@@ -9,10 +9,12 @@ This crate provides a C ABI wrapper around the [moq-transport](https://crates.io
 cargo build --release
 ```
 
-**Full Backend (with moq-transport):**
+**Full Backend, IETF Draft 18 (released build; Cloudflare's hosted relay):**
 ```bash
-cargo build --release --features with_moq
+cargo build --release --locked --features with_moq_draft18
 ```
+
+Other drafts: `--features with_moq_draft07` or `--features with_moq` (Draft 14).
 
 ## Outputs
 
@@ -31,6 +33,11 @@ The crate includes comprehensive unit tests covering all FFI functions:
 **Run tests (stub backend):**
 ```bash
 cargo test
+```
+
+**Run tests (full backend - Draft 18):**
+```bash
+cargo test --features with_moq_draft18
 ```
 
 **Run tests (full backend - Draft 14):**
@@ -71,8 +78,15 @@ The test suite covers:
 
 ## Features
 
-- `with_moq` - Enable full moq-transport integration (IETF Draft 14, default: disabled)
-- `with_moq_draft07` - Enable Draft 07 integration (CloudFlare production relay, mutually exclusive with `with_moq`)
+Exactly one of these may be enabled; with none, the stub backend is built.
+
+- `with_moq_draft18` - IETF Draft 18 (moq-transport 0.17.1). Speaks to Cloudflare's hosted relay at `https://draft-18.cloudflare.mediaoverquic.com`; a relay connection token may be put in the URL path. This is the feature the released binaries use.
+- `with_moq` - IETF Draft 14 (moq-transport 0.11)
+- `with_moq_draft07` - IETF Draft 07 (cloudflare/moq-rs `draft-ietf-moq-transport-07` branch), for self-hosted draft-07 relays
+
+The relay's TLS certificate is checked against the system roots. To trust a test CA (for example a local relay with a self-signed certificate), set `SSL_CERT_FILE` to a PEM file of trusted roots; it then replaces the system roots for the process.
+
+Rust 1.87.0 builds all features with the committed `Cargo.lock`; build with `--locked` so cargo does not move to newer dependency versions that need a later Rust.
 
 ## License
 

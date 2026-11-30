@@ -8,6 +8,82 @@ The integration tests validate end-to-end functionality of the moq-ffi library b
 
 ## Test Suites
 
+### Live Draft-18 Relay Tests
+
+**File**: `relay_integration_draft18.rs` (feature `with_moq_draft18`)
+
+Runs the library against a real draft-18 relay, such as Cloudflare's hosted
+relay or a local `moq-relay-ietf`. The relay comes from two environment
+variables:
+
+- `MOQ_FFI_TEST_RELAY_URL`: the relay address only, e.g.
+  `https://draft-18.cloudflare.mediaoverquic.com`
+- `MOQ_FFI_TEST_RELAY_TOKEN` (optional): a relay connection token. It is
+  appended as the URL path (`https://<relay>/<token>`). Publishing needs a
+  publish+subscribe token.
+
+- `MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN` (optional): a subscribe-only token
+  for the same relay, used by `live_subscribe_only_token_cannot_announce`;
+  without it that test prints a skipped line and passes.
+
+The tests are `#[ignore]`d and run only with `--ignored`. With
+`MOQ_FFI_TEST_RELAY_URL` unset each test prints
+`skipped: MOQ_FFI_TEST_RELAY_URL not set` and passes. Each test is bounded
+(90 s). Output names the relay by scheme, host and port only; the token and
+the full URL are never printed.
+
+**Test Cases**: connect reaches CONNECTED (prints the state sequence);
+STREAM and DATAGRAM publish/subscribe deliver byte-exact payloads on a fresh
+namespace per run; two namespaces stay isolated; an oversized datagram is
+refused while the track keeps delivering; unsubscribe then resubscribe;
+a second subscriber for the same track is refused; with a sender publishing
+continuously, a receiver that joins late and resubscribes twice gets every
+object once and in order (stream and datagram);
+a subscriber started 2 s before the announce is accepted once the track is
+published and then receives everything; a sender that is replaced, or that
+recreates its publisher, is picked up again from its first object and without
+repeats, in stream and in datagram mode (the new publisher's object numbers
+start again below the old one's); an announce
+with a subscribe-only token returns at once and its refusal, with the
+relay's error code, reaches the publisher;
+a clean disconnect reports DISCONNECTED once; a token with one character
+changed fails (only when a token is set; it fails if the relay accepts the
+wrong token).
+
+Set the token yourself in the shell, without echoing it: do not `echo` it,
+do not put it in a script or file under version control, and do not paste
+it into issues or logs. Clear it when you are done.
+
+**Windows (PowerShell)**:
+```powershell
+cd moq_ffi
+$env:MOQ_FFI_TEST_RELAY_URL = "https://draft-18.cloudflare.mediaoverquic.com"
+# PowerShell 7.1+; on Windows PowerShell 5.1 use -AsSecureString and convert
+$env:MOQ_FFI_TEST_RELAY_TOKEN = Read-Host -MaskInput "Relay token"
+cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
+Remove-Item Env:MOQ_FFI_TEST_RELAY_TOKEN
+```
+
+**Linux / macOS (bash)**:
+```bash
+cd moq_ffi
+export MOQ_FFI_TEST_RELAY_URL=https://draft-18.cloudflare.mediaoverquic.com
+read -rs -p "Relay token: " MOQ_FFI_TEST_RELAY_TOKEN && export MOQ_FFI_TEST_RELAY_TOKEN; echo
+cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
+unset MOQ_FFI_TEST_RELAY_TOKEN
+```
+
+**Local relay**: point `MOQ_FFI_TEST_RELAY_URL` at it (e.g.
+`https://localhost:4443`) and, if its certificate is not signed by a
+system-trusted CA, set `SSL_CERT_FILE` to a PEM file with the CA that
+signed it. A relay that does not check tokens makes
+`live_wrong_token_fails` fail by design.
+
+**CI**: the `cloudflare-integration-tests` job runs this suite on Linux and
+Windows against `https://draft-18.cloudflare.mediaoverquic.com` when the
+repository secret `MOQ_FFI_TEST_RELAY_TOKEN` is set; without it the job
+passes and its summary says the live tests were skipped.
+
 ### Local Relay Integration Tests
 
 **File**: `local_relay_integration.rs`
