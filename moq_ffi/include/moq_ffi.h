@@ -274,23 +274,27 @@ MOQ_API bool moq_is_connected(const MoqClient* client);
  * @param namespace_str Namespace to announce
  * @return Result of the announcement
  *
- * @note Draft 18: the call waits for the relay's answer, normally one round
- *       trip, at most 5 seconds, and must not be made from a data or catalog
- *       callback (MOQ_ERROR_UNSUPPORTED). It returns
- *       - MOQ_OK once the relay accepted the namespace;
- *       - MOQ_ERROR_CONNECTION_FAILED if the relay refused it, with the
- *         relay's error code in the message, e.g. "Relay refused the
- *         namespace: UNINTERESTED (0x20); this connection may not be allowed
- *         to publish" (what a connection with a subscribe-only token gets
- *         from moq-relay-ietf). The session stays connected;
- *       - MOQ_ERROR_TIMEOUT if the relay did not answer in time; the request
- *         is withdrawn and the call may be repeated.
- *       On any error the namespace is not announced and
- *       moq_create_publisher_ex() for it returns NULL. If the relay ends an
- *       accepted namespace later, it may be announced again.
- * @note Draft 07 and Draft 14: returns MOQ_OK once the request is queued; a
- *       refusal by the relay is not reported, and publishing then fails with
- *       "Failed to create subgroup: cancelled ...".
+ * @note The call never waits for the relay and may be made from any thread,
+ *       including a frame thread and callbacks: it checks its arguments,
+ *       hands the request to the session and returns MOQ_OK. MOQ_OK therefore
+ *       means "request started", not "relay accepted".
+ * @note Draft 18: the relay's answer is followed in the background. If the
+ *       relay refuses the namespace (for example a connection with a
+ *       subscribe-only token: moq-relay-ietf answers UNINTERESTED), or ends it
+ *       later, the reason is kept with the namespace and reported by the next
+ *       calls that use it:
+ *       - moq_create_publisher_ex() returns NULL, and moq_last_error() gives
+ *         e.g. "Relay refused the namespace: UNINTERESTED (0x20); this
+ *         connection may not be allowed to publish";
+ *       - moq_publish_data() on a publisher created before the answer arrived
+ *         returns MOQ_ERROR_CONNECTION_FAILED with the same text.
+ *       The session stays connected. Calling moq_announce_namespace() again
+ *       for such a namespace clears the reason and sends a new request;
+ *       publishers created before must be destroyed and created again.
+ *       Announcing a namespace that is pending or accepted fails with
+ *       MOQ_ERROR_INTERNAL "Namespace already announced", as before.
+ * @note Draft 07 and Draft 14: a refusal by the relay is not reported, and
+ *       publishing then fails with "Failed to create subgroup: cancelled ...".
  * @note Draft 18: the announcement is sent as PUBLISH_NAMESPACE. Namespaces
  *       with an empty field (e.g. "", "a//b", "/a", "a/") are rejected with
  *       MOQ_ERROR_INVALID_ARGUMENT; at most 32 fields. The same rules apply
@@ -321,6 +325,12 @@ MOQ_API MoqPublisher* moq_create_publisher(
  * @param track_name Name of the track
  * @param delivery_mode Delivery mode (datagram or stream)
  * @return Handle to the publisher or NULL on failure
+ *
+ * @note Never waits for the relay. It may be called straight after
+ *       moq_announce_namespace(), before the relay has answered the announce.
+ *       Draft 18: if the relay has already refused or ended the namespace it
+ *       returns NULL and moq_last_error() gives the relay's reason; if that
+ *       answer arrives later, moq_publish_data() reports it.
  */
 MOQ_API MoqPublisher* moq_create_publisher_ex(
     MoqClient* client,
@@ -343,6 +353,17 @@ MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
  * @param delivery_mode Delivery mode (datagram or stream)
  * @return Result of the publish operation
  *
+ * @note Never waits for the relay or the network: the payload is copied into
+ *       the track and sent by the session in the background. A relay that is
+ *       slow does not slow this call down. A payload is delivered to the
+ *       subscriptions that exist when it is sent; it is not kept for
+ *       subscribers that arrive later. This includes payloads published
+ *       between moq_announce_namespace() and the relay's acceptance: they
+ *       return MOQ_OK and reach nobody, because no subscription can exist yet.
+ * @note Draft 18: when the relay refused or ended the publisher's namespace,
+ *       returns MOQ_ERROR_CONNECTION_FAILED with the relay's reason
+ *       ("Relay refused the namespace: ..." or "The namespace ended: ...").
+ *       The session itself may still be connected; check moq_is_connected().
  * @note Datagram mode: each payload must fit in one QUIC datagram, minus the
  *       MoQ datagram header. Draft 18: a larger payload is refused with
  *       MOQ_ERROR_INVALID_ARGUMENT (message and moq_last_error() give the size

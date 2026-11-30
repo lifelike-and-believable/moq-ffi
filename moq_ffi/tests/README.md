@@ -39,7 +39,8 @@ refused while the track keeps delivering; unsubscribe then resubscribe;
 a subscriber started 2 s before the announce is accepted once the track is
 published and then receives everything; a sender that is replaced, or that
 recreates its publisher, is picked up again without repeats; an announce
-with a subscribe-only token is refused with the relay's error code;
+with a subscribe-only token returns at once and its refusal, with the
+relay's error code, reaches the publisher;
 a clean disconnect reports DISCONNECTED once; a token with one character
 changed fails (only when a token is set; it fails if the relay accepts the
 wrong token).

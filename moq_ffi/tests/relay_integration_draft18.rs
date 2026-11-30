@@ -725,22 +725,55 @@ fn live_subscribe_only_token_cannot_announce() {
         let client = Client::connect(&read_only, "subscribe-only");
         let namespace = unique_namespace();
         let ns = CString::new(namespace.as_str()).unwrap();
+        let mode = MoqDeliveryMode::MoqDeliveryStream;
+
+        // The announce does not wait for the relay.
         let start = Instant::now();
         let (code, message) = describe(&read_only, unsafe { moq_announce_namespace(client.ptr, ns.as_ptr()) });
-        println!("announce with a subscribe-only token -> {:?} after {:.2?}: {}", code, start.elapsed(), message);
-        assert_ne!(code, MoqResultCode::MoqOk, "announce succeeded with a subscribe-only token");
+        let took = start.elapsed();
+        println!("announce with a subscribe-only token -> {:?} after {:.2?} {}", code, took, message);
+        assert_eq!(code, MoqResultCode::MoqOk, "announce must return before the relay answers");
+        assert!(took < Duration::from_millis(50), "announce held the caller for {:?}", took);
+
+        // As the plugin does: the publisher is created straight away. The
+        // refusal then shows at the first publishes, or at create-publisher.
+        let track = CString::new("primary").unwrap();
+        let publisher = unsafe { moq_create_publisher_ex(client.ptr, ns.as_ptr(), track.as_ptr(), mode) };
+        let mut reason = None;
+        let waited = Instant::now();
+        if publisher.is_null() {
+            reason = Some(format!("create-publisher: {}", last_error(&read_only)));
+        } else {
+            while waited.elapsed() < Duration::from_secs(10) {
+                let data = [1u8, 2, 3];
+                let result = unsafe { moq_publish_data(publisher, data.as_ptr(), data.len(), mode) };
+                let (code, message) = describe(&read_only, result);
+                if code != MoqResultCode::MoqOk {
+                    reason = Some(format!("publish -> {:?}: {}", code, message));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            unsafe { moq_publisher_destroy(publisher) };
+        }
+        println!("refusal surfaced after {:.2?}: {:?}", waited.elapsed(), reason);
+        let reason = reason.expect("the relay's refusal never reached the publisher within 10 s");
+        assert!(reason.contains("Relay refused the namespace"), "unexpected failure text: {}", reason);
         assert!(unsafe { moq_is_connected(client.ptr) }, "refused announce ended the session");
 
-        // The namespace is not left half-announced: a publisher cannot be made for it.
-        let track = CString::new("primary").unwrap();
-        let publisher = unsafe {
-            moq_create_publisher_ex(client.ptr, ns.as_ptr(), track.as_ptr(), MoqDeliveryMode::MoqDeliveryStream)
-        };
+        // Once known, a new publisher for the namespace is refused with the reason.
+        let publisher = unsafe { moq_create_publisher_ex(client.ptr, ns.as_ptr(), track.as_ptr(), mode) };
         if !publisher.is_null() {
             unsafe { moq_publisher_destroy(publisher) };
             panic!("publisher created for a namespace the relay refused");
         }
-        println!("publisher for the refused namespace: none ({})", last_error(&read_only));
+        let error = last_error(&read_only);
+        println!("publisher for the refused namespace: none ({})", error);
+        assert!(error.contains("Relay refused the namespace"), "{}", error);
+
+        // And the namespace can be announced again (the relay will refuse again).
+        let (code, _) = describe(&read_only, unsafe { moq_announce_namespace(client.ptr, ns.as_ptr()) });
+        assert_eq!(code, MoqResultCode::MoqOk, "a refused namespace could not be announced again");
     });
 }
 

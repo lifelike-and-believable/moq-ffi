@@ -132,6 +132,10 @@ struct ClientInner {
     connection_user_data: usize, // Store as usize for Send safety
     // Track announced namespaces (for publishing)
     announced_namespaces: HashMap<TrackNamespace, TracksWriter>,
+    // Per announced namespace: why it cannot be published to, once the relay
+    // refused or ended it
+    #[cfg(feature = "with_moq_draft18")]
+    namespace_status: HashMap<TrackNamespace, NamespaceStatus>,
     // Handle to session run task
     session_task: Option<tokio::task::JoinHandle<()>>,
     // Callback for namespace announcements (from other publishers)
@@ -146,6 +150,12 @@ struct ClientInner {
     // run task only reports the end of the session it was started for
     session_generation: u64,
 }
+
+/// None while the relay's answer is pending or after it accepted the
+/// namespace; the reason once it refused or ended it. Shared with the
+/// namespace's publishers.
+#[cfg(feature = "with_moq_draft18")]
+type NamespaceStatus = Arc<Mutex<Option<String>>>;
 
 #[repr(C)]
 pub struct MoqClient {
@@ -213,6 +223,7 @@ fn report_session_end(
             inner.announced_namespaces.clear();
             #[cfg(feature = "with_moq_draft18")]
             {
+                inner.namespace_status.clear();
                 inner.datagram_session = None;
             }
             // This is the run task's own handle; dropping it only detaches.
@@ -317,6 +328,8 @@ struct PublisherInner {
     // Datagram mode: the session whose limit each payload must fit
     #[cfg(feature = "with_moq_draft18")]
     datagram_session: Option<web_transport_quinn::Session>,
+    #[cfg(feature = "with_moq_draft18")]
+    namespace_status: NamespaceStatus,
 }
 
 #[repr(C)]
@@ -656,6 +669,8 @@ pub extern "C" fn moq_client_create() -> *mut MoqClient {
                 connection_callback: None,
                 connection_user_data: 0,
                 announced_namespaces: HashMap::new(),
+                #[cfg(feature = "with_moq_draft18")]
+                namespace_status: HashMap::new(),
                 session_task: None,
                 announce_callback: None,
                 announce_user_data: 0,
@@ -709,6 +724,7 @@ pub unsafe extern "C" fn moq_client_destroy(client: *mut MoqClient) {
                 inner.url = None;
                 #[cfg(feature = "with_moq_draft18")]
                 {
+                    inner.namespace_status.clear();
                     inner.datagram_session = None;
                 }
             }
@@ -768,6 +784,7 @@ unsafe fn moq_connect_impl(
 ) -> MoqResult {
     // Ensure crypto provider is initialized before any TLS/QUIC operations
     ensure_crypto_init();
+
     
     if client.is_null() || url.is_null() {
         set_last_error("Client or URL is null".to_string());
@@ -1174,6 +1191,7 @@ pub unsafe extern "C" fn moq_disconnect(client: *mut MoqClient) -> MoqResult {
         inner.url = None;
         #[cfg(feature = "with_moq_draft18")]
         {
+            inner.namespace_status.clear();
             inner.datagram_session = None;
         }
 
@@ -1331,6 +1349,10 @@ unsafe fn moq_announce_namespace_impl(
         }
     };
 
+    // A namespace the relay refused or ended may be announced again.
+    #[cfg(feature = "with_moq_draft18")]
+    forget_ended_namespace(&mut inner, &track_namespace);
+
     if inner.announced_namespaces.contains_key(&track_namespace) {
         set_last_error(format!("Namespace already announced: {}", namespace_str));
         return make_error_result(
@@ -1351,19 +1373,14 @@ unsafe fn moq_announce_namespace_impl(
         }
     };
 
-    // Draft 18 waits for the relay's answer before reporting success;
-    // the rest of this function is the other drafts' unconfirmed announce.
+    // Draft 18 follows the relay's answer in the background (see
+    // announce_in_background); the rest of this function is the other
+    // drafts' announce, which never learns the answer.
     #[cfg(feature = "with_moq_draft18")]
     {
-        let session_generation = inner.session_generation;
-        drop(inner);
-        return announce_confirmed(
-            client_ref.inner.clone(),
-            session_generation,
-            publisher,
-            track_namespace,
-            &namespace_str,
-        );
+        announce_in_background(&mut inner, publisher, track_namespace, &namespace_str);
+        log::info!("Announcing namespace: {}", namespace_str);
+        return make_ok_result();
     }
 
     // Create tracks for this namespace
@@ -1512,6 +1529,14 @@ unsafe fn moq_create_publisher_ex_impl(
         return std::ptr::null_mut();
     }
 
+    // The relay refused or ended the namespace: say why instead of creating
+    // a publisher that can only fail.
+    #[cfg(feature = "with_moq_draft18")]
+    if let Some(reason) = inner.namespace_status.get(&track_namespace).and_then(namespace_problem) {
+        set_last_error(reason);
+        return std::ptr::null_mut();
+    }
+
     // Get the tracks writer for this namespace
     let tracks_writer = match inner.announced_namespaces.get_mut(&track_namespace) {
         Some(tw) => tw,
@@ -1560,6 +1585,9 @@ unsafe fn moq_create_publisher_ex_impl(
     };
 
     #[cfg(feature = "with_moq_draft18")]
+    let namespace_status = inner.namespace_status.get(&track_namespace).cloned().unwrap_or_default();
+
+    #[cfg(feature = "with_moq_draft18")]
     let datagram_session = match delivery_mode {
         MoqDeliveryMode::MoqDeliveryDatagram => inner.datagram_session.clone(),
         MoqDeliveryMode::MoqDeliveryStream => None,
@@ -1576,6 +1604,8 @@ unsafe fn moq_create_publisher_ex_impl(
             group_id_counter: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "with_moq_draft18")]
             datagram_session,
+            #[cfg(feature = "with_moq_draft18")]
+            namespace_status,
         })),
     };
 
@@ -1689,6 +1719,14 @@ unsafe fn moq_publish_data_impl(
     
     // Get counter value before borrowing mode
     let counter_val = inner.group_id_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // The relay refused or ended the publisher's namespace (the answer to the
+    // announce can arrive after the publisher was created).
+    #[cfg(feature = "with_moq_draft18")]
+    if let Some(reason) = namespace_problem(&inner.namespace_status) {
+        set_last_error(reason.clone());
+        return make_error_result(MoqResultCode::MoqErrorConnectionFailed, &reason);
+    }
 
     #[cfg(feature = "with_moq_draft18")]
     let datagram_limit = inner.datagram_session.as_ref().and_then(session_max_datagram_size);
@@ -2619,10 +2657,6 @@ fn describe_subgroup_error(error: &str) -> String {
     format!("Failed to create subgroup: {}", error)
 }
 
-/// How long moq_announce_namespace waits for the relay's answer.
-#[cfg(feature = "with_moq_draft18")]
-const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Text for a REQUEST_ERROR code (draft-18 request error registry).
 #[cfg(feature = "with_moq_draft18")]
 fn request_error_name(code: u64) -> &'static str {
@@ -2712,81 +2746,72 @@ async fn serve_namespace(
     }
 }
 
-/// Sends PUBLISH_NAMESPACE, waits (bounded) for the relay's answer and, when
-/// the relay accepts, registers the namespace and starts serving it.
+/// Removes a namespace the relay refused or ended, so that it can be
+/// announced again. Returns whether it removed one.
 #[cfg(feature = "with_moq_draft18")]
-fn announce_confirmed(
-    client: Arc<Mutex<ClientInner>>,
-    session_generation: u64,
+fn forget_ended_namespace(inner: &mut ClientInner, namespace: &TrackNamespace) -> bool {
+    let ended = inner
+        .namespace_status
+        .get(namespace)
+        .is_some_and(|status| status.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+    if ended {
+        inner.namespace_status.remove(namespace);
+        inner.announced_namespaces.remove(namespace);
+    }
+    ended
+}
+
+/// Why a namespace cannot be published to, if the relay refused or ended it.
+#[cfg(feature = "with_moq_draft18")]
+fn namespace_problem(status: &NamespaceStatus) -> Option<String> {
+    status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Registers the namespace and starts a task that sends PUBLISH_NAMESPACE,
+/// awaits the relay's answer and serves the namespace once accepted. Never
+/// waits: the caller may be a frame thread. A refusal, or the relay ending
+/// the namespace later, is recorded in the namespace's status, where
+/// moq_create_publisher_ex and moq_publish_data find it.
+#[cfg(feature = "with_moq_draft18")]
+fn announce_in_background(
+    inner: &mut ClientInner,
     mut publisher: MoqTransportPublisher,
     namespace: TrackNamespace,
     namespace_str: &str,
-) -> MoqResult {
-    // Waiting blocks on the runtime, which a runtime thread cannot do.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let message = "moq_announce_namespace cannot be called from a data or catalog callback";
-        set_last_error(message.to_string());
-        return make_error_result(MoqResultCode::MoqErrorUnsupported, message);
-    }
-
-    let request_namespace = namespace.clone();
-    let answer = RUNTIME.block_on(async move {
-        timeout(ANNOUNCE_TIMEOUT, async move {
-            let request = publisher
-                .publish_namespace_start(request_namespace)
-                .await
-                .map_err(|e| format!("Failed to send the announce: {}", e))?;
-            request.ok().await.map_err(|e| describe_announce_refusal(&e))?;
-            Ok::<_, String>(request)
-        })
-        .await
-    });
-
-    let request = match answer {
-        Ok(Ok(request)) => request,
-        Ok(Err(reason)) => {
-            log::error!("Announce of {} failed: {}", namespace_str, reason);
-            set_last_error(reason.clone());
-            return make_error_result(MoqResultCode::MoqErrorConnectionFailed, &reason);
-        }
-        // Dropping the unanswered request cancelled it.
-        Err(_) => {
-            let message = format!(
-                "Relay did not answer the announce within {} seconds",
-                ANNOUNCE_TIMEOUT.as_secs()
-            );
-            log::error!("Announce of {} failed: {}", namespace_str, message);
-            set_last_error(message.clone());
-            return make_error_result(MoqResultCode::MoqErrorTimeout, &message);
-        }
-    };
-
+) {
     let (tracks_writer, _tracks_request, tracks_reader) = serve::Tracks::new(namespace.clone()).produce();
-    {
-        let mut inner = client.lock().unwrap_or_else(|p| p.into_inner());
-        if !inner.connected || inner.session_generation != session_generation {
-            set_last_error("Not connected to MoQ server".to_string());
-            return make_error_result(MoqResultCode::MoqErrorNotConnected, "Not connected to MoQ server");
-        }
-        inner.announced_namespaces.insert(namespace.clone(), tracks_writer);
-    }
+    let status = NamespaceStatus::default();
+    inner.announced_namespaces.insert(namespace.clone(), tracks_writer);
+    inner.namespace_status.insert(namespace.clone(), status.clone());
 
-    let log_name = namespace_str.to_string();
-    RUNTIME.spawn(async move {
+    let name = namespace_str.to_string();
+    let log_name = name.clone();
+    RUNTIME.spawn(follow_announce(status, name, async move {
+        let request = match publisher.publish_namespace_start(namespace).await {
+            Ok(request) => request,
+            Err(e) => return format!("Failed to send the announce: {}", e),
+        };
+        if let Err(e) = request.ok().await {
+            return describe_announce_refusal(&e);
+        }
+        log::info!("Relay accepted namespace {}", log_name);
         match serve_namespace(request, tracks_reader).await {
-            Ok(()) => log::info!("Namespace {} is no longer announced", log_name),
-            Err(e) => log::error!("Namespace {} ended: {}", log_name, e),
+            Ok(()) => "The namespace is no longer announced".to_string(),
+            Err(e) => format!("The namespace ended: {}", e),
         }
-        // The relay or the session ended the namespace: forget it, so that it
-        // can be announced again and publishers are not created for it.
-        let mut inner = client.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.session_generation == session_generation {
-            inner.announced_namespaces.remove(&namespace);
-        }
-    });
+    }));
+}
 
-    log::info!("Announced namespace: {}", namespace_str);
-    make_ok_result()
+/// Runs an announce to its end and records why it ended.
+#[cfg(feature = "with_moq_draft18")]
+async fn follow_announce(
+    status: NamespaceStatus,
+    namespace: String,
+    announce: impl std::future::Future<Output = String>,
+) {
+    let reason = announce.await;
+    log::error!("Namespace {}: {}", namespace, reason);
+    *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
 }
 
 /// First delay before a refused or ended subscription is tried again.
@@ -4932,6 +4957,109 @@ mod tests {
             assert!(text.contains("UNINTERESTED (0x20)"), "{}", text);
             let text = describe_announce_refusal(&serve::ServeError::Closed(0x77));
             assert!(text.contains("unknown code (0x77)"), "{}", text);
+        }
+
+        const REFUSAL: &str = "Relay refused the namespace: UNINTERESTED (0x20); this connection may not be allowed to publish";
+
+        /// A connected client with one announced namespace whose status is returned.
+        /// The TracksReader is returned to keep the namespace's tracks alive.
+        fn client_with_namespace(namespace: &str) -> (*mut MoqClient, NamespaceStatus, serve::TracksReader) {
+            let client = moq_client_create();
+            let ns = TrackNamespace::from_utf8_path(namespace);
+            let (writer, _request, reader) = serve::Tracks::new(ns.clone()).produce();
+            let status = NamespaceStatus::default();
+            let mut inner = unsafe { (*client).inner.lock().unwrap() };
+            inner.connected = true;
+            inner.announced_namespaces.insert(ns.clone(), writer);
+            inner.namespace_status.insert(ns, status.clone());
+            drop(inner);
+            (client, status, reader)
+        }
+
+        fn create_publisher(client: *mut MoqClient, namespace: &str) -> *mut MoqPublisher {
+            let ns = CString::new(namespace).unwrap();
+            let track = CString::new("primary").unwrap();
+            unsafe { moq_create_publisher_ex(client, ns.as_ptr(), track.as_ptr(), MoqDeliveryMode::MoqDeliveryStream) }
+        }
+
+        fn publish(publisher: *mut MoqPublisher) -> (MoqResultCode, String) {
+            let data = [1u8, 2, 3];
+            let result = unsafe { moq_publish_data(publisher, data.as_ptr(), data.len(), MoqDeliveryMode::MoqDeliveryStream) };
+            let message = if result.message.is_null() {
+                String::new()
+            } else {
+                let text = unsafe { CStr::from_ptr(result.message).to_string_lossy().to_string() };
+                unsafe { moq_free_str(result.message) };
+                text
+            };
+            (result.code, message)
+        }
+
+        #[test]
+        fn test_announce_outcome_is_recorded_without_blocking_the_caller() {
+            // The relay never answers: starting to follow the announce returns at once.
+            let pending = NamespaceStatus::default();
+            let start = std::time::Instant::now();
+            let task = RUNTIME.spawn(follow_announce(pending.clone(), "test/ns".to_string(), std::future::pending()));
+            assert!(start.elapsed() < Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(namespace_problem(&pending), None, "no answer is not a refusal");
+            task.abort();
+
+            // The relay refuses: the reason is recorded.
+            let refused = NamespaceStatus::default();
+            RUNTIME.block_on(follow_announce(refused.clone(), "test/ns".to_string(), async { REFUSAL.to_string() }));
+            assert_eq!(namespace_problem(&refused).as_deref(), Some(REFUSAL));
+        }
+
+        #[test]
+        fn test_publish_while_the_answer_is_pending_succeeds() {
+            let (client, _status, _reader) = client_with_namespace("test/ns");
+            let publisher = create_publisher(client, "test/ns");
+            assert!(!publisher.is_null(), "{}", last_error_string());
+            assert_eq!(publish(publisher).0, MoqResultCode::MoqOk);
+            unsafe { moq_publisher_destroy(publisher); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_publish_after_refusal_fails_with_the_relays_reason() {
+            // The usual order: announce and create-publisher back to back, answer later.
+            let (client, status, _reader) = client_with_namespace("test/ns");
+            let publisher = create_publisher(client, "test/ns");
+            assert!(!publisher.is_null());
+            *status.lock().unwrap() = Some(REFUSAL.to_string());
+
+            let (code, message) = publish(publisher);
+            assert_eq!(code, MoqResultCode::MoqErrorConnectionFailed);
+            assert_eq!(message, REFUSAL);
+            assert_eq!(last_error_string(), REFUSAL);
+            unsafe { moq_publisher_destroy(publisher); moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_create_publisher_for_refused_namespace_fails_with_the_reason() {
+            let (client, status, _reader) = client_with_namespace("test/ns");
+            *status.lock().unwrap() = Some(REFUSAL.to_string());
+            let publisher = create_publisher(client, "test/ns");
+            assert!(publisher.is_null());
+            assert_eq!(last_error_string(), REFUSAL);
+            unsafe { moq_client_destroy(client); }
+        }
+
+        #[test]
+        fn test_refused_namespace_can_be_announced_again() {
+            let (client, status, _reader) = client_with_namespace("test/ns");
+            let ns = TrackNamespace::from_utf8_path("test/ns");
+            {
+                let mut inner = unsafe { (*client).inner.lock().unwrap() };
+                assert!(!forget_ended_namespace(&mut inner, &ns), "an accepted or pending namespace stays announced");
+                assert!(inner.announced_namespaces.contains_key(&ns));
+                *status.lock().unwrap() = Some(REFUSAL.to_string());
+                assert!(forget_ended_namespace(&mut inner, &ns));
+                assert!(!inner.announced_namespaces.contains_key(&ns));
+                assert!(!inner.namespace_status.contains_key(&ns));
+            }
+            unsafe { moq_client_destroy(client); }
         }
 
         #[test]
