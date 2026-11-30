@@ -465,7 +465,12 @@ async fn run_session(
     let close = timeout(Duration::from_millis(500), transport.closed())
         .await
         .ok()
-        .map(|e| e.to_string());
+        .map(|e| match e {
+            web_transport_quinn::SessionError::WebTransportError(
+                web_transport_quinn::WebTransportError::Closed(code, reason),
+            ) => describe_session_close(code, &reason),
+            other => other.to_string(),
+        });
     #[cfg(not(feature = "with_moq_draft18"))]
     let close: Option<String> = None;
 
@@ -3049,20 +3054,34 @@ async fn follow_announce(
 #[cfg(feature = "with_moq_draft18")]
 const RESUBSCRIBE_FIRST_DELAY: Duration = Duration::from_millis(250);
 
-/// Longest delay between subscribe attempts: how long a receiver that was
-/// started first waits, at worst, after its sender appears. Every attempt
-/// uses a request ID, of which a moq-rs relay accepts 65536 per session, so
-/// one waiting track can retry for about 36 hours on one session.
+/// Longest delay between subscribe attempts, by how long the subscription
+/// has been waiting: `(waited at least, delay cap)`. The cap is how long a
+/// receiver waits, at worst, after its sender appears: 2 s when the sender
+/// was gone for under 2 minutes (a restart), 5 s under 10 minutes, 10 s
+/// after that.
+///
+/// The slow-down exists because every attempt uses a request ID. IDs are
+/// counted per session, shared by all of its subscribes and announces, and a
+/// moq-rs relay ends a session that has used 65,536 of them. At a flat 2 s,
+/// N waiting tracks would exhaust a session in about 36/N hours (3 tracks:
+/// 12 h). With this schedule a long wait costs 6 IDs a minute per track:
+/// about 182/N hours (3 tracks: 60 h, 10 tracks: 18 h).
 #[cfg(feature = "with_moq_draft18")]
-const RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(2);
+const RESUBSCRIBE_CAPS: [(Duration, Duration); 3] = [
+    (Duration::ZERO, Duration::from_secs(2)),
+    (Duration::from_secs(120), Duration::from_secs(5)),
+    (Duration::from_secs(600), Duration::from_secs(10)),
+];
 
 /// A subscription that lasted this long before it ended starts over with the
-/// first delay; a shorter one keeps backing off, so a track that is accepted
-/// and ended at once is not retried four times a second.
+/// first delay and a fresh waiting time; a shorter one keeps backing off, so
+/// a track that is accepted and ended at once is not retried four times a
+/// second.
 #[cfg(feature = "with_moq_draft18")]
 const RESUBSCRIBE_STABLE_AFTER: Duration = Duration::from_secs(10);
 
-/// Delays between subscribe attempts: doubling from the first delay to the cap.
+/// Delays between subscribe attempts: doubling from the first delay to the
+/// cap for the time waited so far.
 #[cfg(feature = "with_moq_draft18")]
 struct Backoff {
     next: Duration,
@@ -3078,11 +3097,50 @@ impl Backoff {
         self.next = RESUBSCRIBE_FIRST_DELAY;
     }
 
-    fn next_delay(&mut self) -> Duration {
-        let delay = self.next;
-        self.next = (delay * 2).min(RESUBSCRIBE_MAX_DELAY);
+    /// The delay before the next attempt, `waited` after the subscription
+    /// was last active (or was created).
+    fn next_delay(&mut self, waited: Duration) -> Duration {
+        let cap = resubscribe_cap(waited);
+        let delay = self.next.min(cap);
+        self.next = (delay * 2).min(cap);
         delay
     }
+}
+
+#[cfg(feature = "with_moq_draft18")]
+fn resubscribe_cap(waited: Duration) -> Duration {
+    RESUBSCRIBE_CAPS
+        .iter()
+        .rev()
+        .find(|(from, _)| waited >= *from)
+        .map_or(RESUBSCRIBE_CAPS[0].1, |(_, cap)| *cap)
+}
+
+/// Text for a WebTransport close sent by the relay. The code names are
+/// moq-transport's session termination codes (SessionError::code).
+#[cfg(feature = "with_moq_draft18")]
+fn describe_session_close(code: u32, reason: &str) -> String {
+    let name = match code {
+        0x0 => Some("NO_ERROR"),
+        0x1 => Some("INTERNAL_ERROR"),
+        0x3 => Some("PROTOCOL_VIOLATION"),
+        0x4 => Some("INVALID_REQUEST_ID"),
+        0x5 => Some("DUPLICATE_TRACK_ALIAS"),
+        0x7 => Some("TOO_MANY_REQUESTS"),
+        _ => None,
+    };
+    let mut text = match name {
+        Some(name) => format!("relay closed the session: {} (code {})", name, code),
+        None => format!("relay closed the session: code {}", code),
+    };
+    if !reason.is_empty() {
+        text.push(' ');
+        text.push_str(reason);
+    }
+    if code == 0x7 {
+        text.push_str("; this session has used up its request IDs, connect again");
+    }
+    text
 }
 
 /// How one subscribe attempt ended, with the reason.
@@ -3107,6 +3165,7 @@ async fn keep_subscribed<A, Fut>(
     Fut: std::future::Future<Output = AttemptEnd>,
 {
     let mut backoff = Backoff::new();
+    let mut waiting_since = std::time::Instant::now();
     while keep_going() {
         let started = std::time::Instant::now();
         match attempt().await {
@@ -3114,11 +3173,12 @@ async fn keep_subscribed<A, Fut>(
             AttemptEnd::Ended(reason) => {
                 if started.elapsed() >= RESUBSCRIBE_STABLE_AFTER {
                     backoff.reset();
+                    waiting_since = std::time::Instant::now();
                 }
                 on_inactive(reason);
             }
         }
-        tokio::time::sleep(backoff.next_delay()).await;
+        tokio::time::sleep(backoff.next_delay(waiting_since.elapsed())).await;
     }
 }
 
@@ -5716,10 +5776,62 @@ mod tests {
         #[test]
         fn test_backoff_doubles_to_the_cap_and_resets() {
             let mut backoff = Backoff::new();
-            let delays: Vec<u64> = (0..6).map(|_| backoff.next_delay().as_millis() as u64).collect();
+            let soon = Duration::from_secs(5);
+            let delays: Vec<u64> = (0..6).map(|_| backoff.next_delay(soon).as_millis() as u64).collect();
             assert_eq!(delays, vec![250, 500, 1000, 2000, 2000, 2000]);
             backoff.reset();
-            assert_eq!(backoff.next_delay(), Duration::from_millis(250));
+            assert_eq!(backoff.next_delay(soon), Duration::from_millis(250));
+        }
+
+        #[test]
+        fn test_backoff_slows_down_for_a_long_wait() {
+            // Simulate a receiver waiting for a sender: follow the schedule on a virtual clock.
+            let mut backoff = Backoff::new();
+            let mut waited = Duration::ZERO;
+            let attempts_by = |limit: Duration, backoff: &mut Backoff, waited: &mut Duration| {
+                let mut attempts = 0u64;
+                while *waited < limit {
+                    *waited += backoff.next_delay(*waited);
+                    attempts += 1;
+                }
+                attempts
+            };
+            // First 2 minutes: fast, at most 2 s apart.
+            let first = attempts_by(Duration::from_secs(120), &mut backoff, &mut waited);
+            assert!((60..=64).contains(&first), "{}", first);
+            assert!(backoff.next_delay(Duration::from_secs(119)) <= Duration::from_secs(2));
+            // Up to 10 minutes: at most 5 s apart.
+            assert_eq!(resubscribe_cap(Duration::from_secs(120)), Duration::from_secs(5));
+            assert_eq!(resubscribe_cap(Duration::from_secs(599)), Duration::from_secs(5));
+            // After that: 10 s apart.
+            assert_eq!(resubscribe_cap(Duration::from_secs(600)), Duration::from_secs(10));
+            let _ = attempts_by(Duration::from_secs(620), &mut backoff, &mut waited);
+            assert_eq!(backoff.next_delay(waited), Duration::from_secs(10));
+
+            // Request IDs used by one track waiting 24 hours: a tenth of the session's 65,536 with 3 tracks.
+            let mut backoff = Backoff::new();
+            let mut waited = Duration::ZERO;
+            let day = attempts_by(Duration::from_secs(24 * 3600), &mut backoff, &mut waited);
+            assert!((8700..=8800).contains(&day), "{}", day);
+            assert!(3 * day < 65536 / 2);
+
+            // After a reset (the subscription was active) it is fast again.
+            backoff.reset();
+            assert_eq!(backoff.next_delay(Duration::ZERO), Duration::from_millis(250));
+        }
+
+        #[test]
+        fn test_session_close_by_the_relay_is_named() {
+            assert_eq!(
+                describe_session_close(7, "session protocol error"),
+                "relay closed the session: TOO_MANY_REQUESTS (code 7) session protocol error; \
+                 this session has used up its request IDs, connect again"
+            );
+            assert_eq!(
+                describe_session_close(3, "scope resolution failed"),
+                "relay closed the session: PROTOCOL_VIOLATION (code 3) scope resolution failed"
+            );
+            assert_eq!(describe_session_close(99, ""), "relay closed the session: code 99");
         }
 
         #[test]

@@ -495,10 +495,19 @@ MOQ_API MoqResult moq_publish_data(
  *       refuses it (for example because nothing publishes the track yet) or
  *       it ends (the publisher stopped, restarted or was replaced), the
  *       library subscribes again by itself: after 250 ms, then 500 ms, 1 s and
- *       every 2 s, until the relay accepts, or until moq_unsubscribe(),
- *       moq_subscriber_destroy() or the end of the session. A receiver may
- *       therefore be started before its sender, and picks a sender that
- *       restarts up again, within about 2 s of the track being published.
+ *       every 2 s; every 5 s once it has waited 2 minutes and every 10 s once
+ *       it has waited 10 minutes; until the relay accepts, or until
+ *       moq_unsubscribe(), moq_subscriber_destroy() or the end of the session.
+ *       A receiver may therefore be started before its sender, and picks a
+ *       sender that restarts up again: within 2 s of the track being published
+ *       if it waited less than 2 minutes, within 10 s at worst. After a
+ *       subscription was active for 10 s the schedule starts over.
+ *       Each attempt uses one of the session's request IDs, which all
+ *       subscribes and announces of a session share; a moq-rs relay ends a
+ *       session that has used 65,536. Tracks that wait for hours use 6 a
+ *       minute each: 3 waiting tracks last about 60 hours, 10 about 18 hours.
+ *       The session then ends with MOQ_STATE_FAILED and the reason "relay
+ *       closed the session: TOO_MANY_REQUESTS ..."; connect again.
  *       moq_is_subscribed() tells whether the subscription is active now.
  *       Data arrives only while it is active: objects published while it was
  *       not are not delivered later, and nothing is delivered twice. Objects
