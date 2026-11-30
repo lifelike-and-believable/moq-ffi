@@ -1,0 +1,546 @@
+// Live integration tests for the with_moq_draft18 build against a real relay.
+//
+// The relay comes from the environment:
+// - MOQ_FFI_TEST_RELAY_URL: relay address only, e.g.
+//   https://draft-18.cloudflare.mediaoverquic.com
+// - MOQ_FFI_TEST_RELAY_TOKEN: optional relay connection token; when set it is
+//   appended as the URL path (https://<relay>/<token>)
+//
+// Run:
+//   cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
+//
+// With MOQ_FFI_TEST_RELAY_URL unset every test prints a "skipped" line and
+// passes. The token and the full URL are never printed: output names the
+// relay by scheme, host and port only, and any library error text is checked
+// for the token before it is shown.
+
+#![cfg(feature = "with_moq_draft18")]
+
+use std::ffi::{c_void, CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use moq_ffi::*;
+
+const URL_VAR: &str = "MOQ_FFI_TEST_RELAY_URL";
+const TOKEN_VAR: &str = "MOQ_FFI_TEST_RELAY_TOKEN";
+
+/// Upper bound for one test; moq_connect alone may take its 30 s timeout.
+const TEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+struct Relay {
+    url: String,
+    token: Option<String>,
+    display: String,
+}
+
+impl Relay {
+    /// The relay from the environment, or None (with a "skipped" line).
+    fn from_env(test: &str) -> Option<Relay> {
+        let base = match std::env::var(URL_VAR) {
+            Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
+            _ => {
+                println!("{}: skipped: {} not set", test, URL_VAR);
+                return None;
+            }
+        };
+        let token = std::env::var(TOKEN_VAR).ok().filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_string());
+        let url = match &token {
+            Some(t) => format!("{}/{}", base, t),
+            None => base.clone(),
+        };
+        let display = display_address(&base);
+        println!(
+            "{}: relay {} ({})",
+            test,
+            display,
+            if token.is_some() { "token set" } else { "no token" }
+        );
+        Some(Relay { url, token, display })
+    }
+
+    /// Library text made safe to print: the token, if present, is replaced.
+    fn sanitize(&self, text: &str) -> String {
+        match &self.token {
+            Some(t) if text.contains(t.as_str()) => {
+                println!("WARNING: library text contained the relay token (redacted below)");
+                text.replace(t.as_str(), "<token>")
+            }
+            _ => text.to_string(),
+        }
+    }
+}
+
+/// scheme://host:port of a relay address; drops any path, query or userinfo.
+fn display_address(base: &str) -> String {
+    let (scheme, rest) = base.split_once("://").unwrap_or(("https", base));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let has_port = host_port.rsplit_once(':').is_some_and(|(_, p)| p.chars().all(|c| c.is_ascii_digit())) && !host_port.ends_with(']');
+    if has_port {
+        format!("{}://{}", scheme, host_port)
+    } else {
+        format!("{}://{}:443", scheme, host_port)
+    }
+}
+
+/// Runs `body` on its own thread and fails the test if it takes longer than
+/// TEST_TIMEOUT. A panic message from the body is passed on.
+fn bounded(test: &'static str, body: impl FnOnce(Relay) + Send + 'static) {
+    let Some(relay) = Relay::from_env(test) else { return };
+    let _ = moq_init();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(relay)));
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(TEST_TIMEOUT) {
+        Ok(Ok(())) => println!("{}: passed", test),
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!("{}: did not finish within {:?}", test, TEST_TIMEOUT),
+    }
+}
+
+fn last_error(relay: &Relay) -> String {
+    let ptr = moq_last_error();
+    if ptr.is_null() {
+        return "(none)".to_string();
+    }
+    relay.sanitize(&unsafe { CStr::from_ptr(ptr) }.to_string_lossy())
+}
+
+/// Code and sanitized message of a result; frees the message.
+fn describe(relay: &Relay, result: MoqResult) -> (MoqResultCode, String) {
+    let message = if result.message.is_null() {
+        String::new()
+    } else {
+        let text = unsafe { CStr::from_ptr(result.message) }.to_string_lossy().to_string();
+        unsafe { moq_free_str(result.message) };
+        relay.sanitize(&text)
+    };
+    (result.code, message)
+}
+
+/// Connection states recorded by the connection callback.
+#[derive(Default)]
+struct States(Mutex<Vec<MoqConnectionState>>);
+
+impl States {
+    fn list(&self) -> Vec<MoqConnectionState> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+unsafe extern "C" fn on_state(user_data: *mut c_void, state: MoqConnectionState) {
+    (*(user_data as *const States)).0.lock().unwrap().push(state);
+}
+
+/// A connected client; disconnects and destroys on drop. The states live in a
+/// Box so their address stays valid for the callback.
+struct Client {
+    ptr: *mut MoqClient,
+    states: Box<States>,
+}
+
+impl Client {
+    fn connect(relay: &Relay, name: &str) -> Client {
+        let ptr = moq_client_create();
+        assert!(!ptr.is_null(), "moq_client_create failed");
+        let states = Box::<States>::default();
+        let url = CString::new(relay.url.as_str()).expect("relay URL contains a NUL byte");
+        let start = Instant::now();
+        let result = unsafe {
+            moq_connect(ptr, url.as_ptr(), Some(on_state), &*states as *const States as *mut c_void)
+        };
+        let (code, message) = describe(relay, result);
+        println!("[{}] moq_connect -> {:?} after {:.2?}, states {:?}", name, code, start.elapsed(), states.list());
+        if code != MoqResultCode::MoqOk {
+            let error = last_error(relay);
+            unsafe { moq_client_destroy(ptr) };
+            panic!("[{}] connect to {} failed: {:?}: {} (last error: {})", name, relay.display, code, message, error);
+        }
+        assert!(unsafe { moq_is_connected(ptr) }, "[{}] connected but moq_is_connected is false", name);
+        Client { ptr, states }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        unsafe {
+            let result = moq_disconnect(self.ptr);
+            if !result.message.is_null() {
+                moq_free_str(result.message);
+            }
+            moq_client_destroy(self.ptr);
+        }
+    }
+}
+
+/// Payloads received by a data callback.
+#[derive(Default)]
+struct Sink(Mutex<Vec<Vec<u8>>>);
+
+impl Sink {
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+    fn take(&self) -> Vec<Vec<u8>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+unsafe extern "C" fn on_data(user_data: *mut c_void, data: *const u8, len: usize) {
+    let payload = std::slice::from_raw_parts(data, len).to_vec();
+    (*(user_data as *const Sink)).0.lock().unwrap().push(payload);
+}
+
+/// A subscriber with its sink; destroyed before the sink on drop.
+struct Subscription {
+    ptr: *mut MoqSubscriber,
+    sink: Box<Sink>,
+}
+
+impl Subscription {
+    fn new(client: &Client, namespace: &str, track: &str) -> Subscription {
+        let sink = Box::<Sink>::default();
+        let ns = CString::new(namespace).unwrap();
+        let tr = CString::new(track).unwrap();
+        let ptr = unsafe {
+            moq_subscribe(client.ptr, ns.as_ptr(), tr.as_ptr(), Some(on_data), &*sink as *const Sink as *mut c_void)
+        };
+        assert!(!ptr.is_null(), "moq_subscribe failed for {}/{}", namespace, track);
+        Subscription { ptr, sink }
+    }
+
+    fn wait_for(&self, count: usize, within: Duration) -> usize {
+        let start = Instant::now();
+        while self.sink.count() < count && start.elapsed() < within {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.sink.count()
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        unsafe { moq_subscriber_destroy(self.ptr) };
+    }
+}
+
+struct Publisher(*mut MoqPublisher);
+
+impl Publisher {
+    fn new(client: &Client, namespace: &str, track: &str, mode: MoqDeliveryMode) -> Publisher {
+        let ns = CString::new(namespace).unwrap();
+        let tr = CString::new(track).unwrap();
+        let ptr = unsafe { moq_create_publisher_ex(client.ptr, ns.as_ptr(), tr.as_ptr(), mode) };
+        assert!(!ptr.is_null(), "moq_create_publisher_ex failed for {}/{}", namespace, track);
+        Publisher(ptr)
+    }
+
+    fn publish(&self, payload: &[u8], mode: MoqDeliveryMode) -> MoqResult {
+        unsafe { moq_publish_data(self.0, payload.as_ptr(), payload.len(), mode) }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        unsafe { moq_publisher_destroy(self.0) };
+    }
+}
+
+fn announce(relay: &Relay, client: &Client, namespace: &str) {
+    let ns = CString::new(namespace).unwrap();
+    let (code, message) = describe(relay, unsafe { moq_announce_namespace(client.ptr, ns.as_ptr()) });
+    assert_eq!(code, MoqResultCode::MoqOk, "announce {} failed: {}", namespace, message);
+}
+
+/// A namespace no other run uses.
+fn unique_namespace() -> String {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!(
+        "moq-ffi-test/{:x}{:x}{:x}",
+        nanos,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// Payload `k` of a run: binary bytes (0x00 and 0xff included), first byte `k`.
+fn payload(seed: u8, k: u8, len: usize) -> Vec<u8> {
+    let mut p: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed).wrapping_add(k)).collect();
+    p[0] = k;
+    p
+}
+
+/// Time for PUBLISH_NAMESPACE and SUBSCRIBE to settle at the relay.
+const SETTLE: Duration = Duration::from_millis(1500);
+const DELIVERY: Duration = Duration::from_secs(10);
+
+fn pubsub_byte_exact(relay: Relay, mode: MoqDeliveryMode) {
+    let namespace = unique_namespace();
+    println!("namespace {}", namespace);
+    let pub_client = Client::connect(&relay, "pub");
+    let sub_client = Client::connect(&relay, "sub");
+    announce(&relay, &pub_client, &namespace);
+    let publisher = Publisher::new(&pub_client, &namespace, "primary", mode);
+    std::thread::sleep(SETTLE);
+    let subscription = Subscription::new(&sub_client, &namespace, "primary");
+    std::thread::sleep(SETTLE);
+
+    let sent: Vec<Vec<u8>> = (1..=10u8).map(|k| payload(3, k, 16 + 60 * k as usize)).collect();
+    for p in &sent {
+        let (code, message) = describe(&relay, publisher.publish(p, mode));
+        assert_eq!(code, MoqResultCode::MoqOk, "publish failed: {}", message);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let got = subscription.wait_for(sent.len(), DELIVERY);
+    let received = subscription.sink.take();
+    println!("{:?}: published {}, received {}", mode, sent.len(), got);
+    assert_eq!(received, sent, "{:?}: received payloads differ from those published", mode);
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_connect_reaches_connected() {
+    bounded("live_connect_reaches_connected", |relay| {
+        let client = Client::connect(&relay, "client");
+        let states = client.states.list();
+        assert_eq!(
+            states,
+            vec![MoqConnectionState::MoqStateConnecting, MoqConnectionState::MoqStateConnected],
+            "unexpected state sequence"
+        );
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_stream_pubsub_byte_exact() {
+    bounded("live_stream_pubsub_byte_exact", |relay| pubsub_byte_exact(relay, MoqDeliveryMode::MoqDeliveryStream));
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_datagram_pubsub_byte_exact() {
+    bounded("live_datagram_pubsub_byte_exact", |relay| pubsub_byte_exact(relay, MoqDeliveryMode::MoqDeliveryDatagram));
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_namespaces_are_isolated() {
+    bounded("live_namespaces_are_isolated", |relay| {
+        let (ns_a, ns_b) = (unique_namespace(), unique_namespace());
+        println!("namespaces {} and {}", ns_a, ns_b);
+        let client_a = Client::connect(&relay, "pubA");
+        let client_b = Client::connect(&relay, "pubB");
+        let sub_client = Client::connect(&relay, "sub");
+        announce(&relay, &client_a, &ns_a);
+        announce(&relay, &client_b, &ns_b);
+        let pub_a = Publisher::new(&client_a, &ns_a, "primary", MoqDeliveryMode::MoqDeliveryStream);
+        let pub_b = Publisher::new(&client_b, &ns_b, "primary", MoqDeliveryMode::MoqDeliveryStream);
+        std::thread::sleep(SETTLE);
+        let sub_a = Subscription::new(&sub_client, &ns_a, "primary");
+        let sub_b = Subscription::new(&sub_client, &ns_b, "primary");
+        std::thread::sleep(SETTLE);
+
+        let sent_a: Vec<Vec<u8>> = (1..=5u8).map(|k| payload(0xA0, k, 100)).collect();
+        let sent_b: Vec<Vec<u8>> = (1..=5u8).map(|k| payload(0xB0, k, 100)).collect();
+        for (a, b) in sent_a.iter().zip(&sent_b) {
+            describe(&relay, pub_a.publish(a, MoqDeliveryMode::MoqDeliveryStream));
+            describe(&relay, pub_b.publish(b, MoqDeliveryMode::MoqDeliveryStream));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        sub_a.wait_for(5, DELIVERY);
+        sub_b.wait_for(5, DELIVERY);
+        let (got_a, got_b) = (sub_a.sink.take(), sub_b.sink.take());
+        println!("namespace A received {}, namespace B received {}", got_a.len(), got_b.len());
+        assert_eq!(got_a, sent_a, "namespace A did not receive exactly its own payloads");
+        assert_eq!(got_b, sent_b, "namespace B did not receive exactly its own payloads");
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_oversized_datagram_is_refused() {
+    bounded("live_oversized_datagram_is_refused", |relay| {
+        let namespace = unique_namespace();
+        let pub_client = Client::connect(&relay, "pub");
+        let sub_client = Client::connect(&relay, "sub");
+        announce(&relay, &pub_client, &namespace);
+        let mode = MoqDeliveryMode::MoqDeliveryDatagram;
+        let publisher = Publisher::new(&pub_client, &namespace, "primary", mode);
+        std::thread::sleep(SETTLE);
+        let subscription = Subscription::new(&sub_client, &namespace, "primary");
+        std::thread::sleep(SETTLE);
+
+        let first = payload(9, 1, 200);
+        assert_eq!(describe(&relay, publisher.publish(&first, mode)).0, MoqResultCode::MoqOk);
+        std::thread::sleep(Duration::from_millis(100));
+        let (code, message) = describe(&relay, publisher.publish(&vec![0x55; 4000], mode));
+        println!("4000-byte datagram -> {:?}: {}", code, message);
+        assert_eq!(code, MoqResultCode::MoqErrorInvalidArgument, "oversized datagram was not refused");
+        let last = payload(9, 2, 200);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(describe(&relay, publisher.publish(&last, mode)).0, MoqResultCode::MoqOk);
+
+        subscription.wait_for(2, DELIVERY);
+        let received = subscription.sink.take();
+        println!("received {} datagrams after the refused one", received.len());
+        assert_eq!(received, vec![first, last], "track did not keep delivering after the refused datagram");
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_unsubscribe_then_resubscribe() {
+    bounded("live_unsubscribe_then_resubscribe", |relay| {
+        let namespace = unique_namespace();
+        let pub_client = Client::connect(&relay, "pub");
+        let sub_client = Client::connect(&relay, "sub");
+        announce(&relay, &pub_client, &namespace);
+        let mode = MoqDeliveryMode::MoqDeliveryStream;
+        let publisher = Publisher::new(&pub_client, &namespace, "primary", mode);
+        std::thread::sleep(SETTLE);
+
+        let first = Subscription::new(&sub_client, &namespace, "primary");
+        std::thread::sleep(SETTLE);
+        let batch1: Vec<Vec<u8>> = (1..=3u8).map(|k| payload(1, k, 64)).collect();
+        for p in &batch1 {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        first.wait_for(3, DELIVERY);
+        let (code, _) = describe(&relay, unsafe { moq_unsubscribe(first.ptr) });
+        assert_eq!(code, MoqResultCode::MoqOk);
+        assert!(!unsafe { moq_is_subscribed(first.ptr) });
+
+        for k in 4..=6u8 {
+            describe(&relay, publisher.publish(&payload(1, k, 64), mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(first.sink.take(), batch1, "data arrived after unsubscribe, or the first batch was incomplete");
+        assert!(unsafe { moq_is_connected(sub_client.ptr) }, "unsubscribe ended the session");
+
+        let second = Subscription::new(&sub_client, &namespace, "primary");
+        std::thread::sleep(SETTLE);
+        let batch2: Vec<Vec<u8>> = (7..=9u8).map(|k| payload(1, k, 64)).collect();
+        for p in &batch2 {
+            describe(&relay, publisher.publish(p, mode));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        second.wait_for(3, DELIVERY);
+        println!("first subscription {} payloads, second {}", first.sink.count(), second.sink.count());
+        assert_eq!(second.sink.take(), batch2, "resubscription did not receive the new payloads");
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_clean_disconnect() {
+    bounded("live_clean_disconnect", |relay| {
+        let client = Client::connect(&relay, "client");
+        let (code, _) = describe(&relay, unsafe { moq_disconnect(client.ptr) });
+        assert_eq!(code, MoqResultCode::MoqOk);
+        assert!(!unsafe { moq_is_connected(client.ptr) });
+        // A late session-end report would show up as a second end state.
+        std::thread::sleep(Duration::from_secs(2));
+        let states = client.states.list();
+        println!("states {:?}", states);
+        assert_eq!(
+            states,
+            vec![
+                MoqConnectionState::MoqStateConnecting,
+                MoqConnectionState::MoqStateConnected,
+                MoqConnectionState::MoqStateDisconnected
+            ]
+        );
+    });
+}
+
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and MOQ_FFI_TEST_RELAY_TOKEN and run with --ignored"]
+fn live_wrong_token_fails() {
+    bounded("live_wrong_token_fails", |relay| {
+        let Some(token) = relay.token.clone() else {
+            println!("live_wrong_token_fails: skipped: {} not set", TOKEN_VAR);
+            return;
+        };
+        // Flip one character (last one) so the token is wrong but well-formed.
+        let mut chars: Vec<char> = token.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let wrong: String = chars.into_iter().collect();
+        let base = relay.url.strip_suffix(token.as_str()).unwrap_or(&relay.url).to_string();
+        let wrong_relay = Relay {
+            url: format!("{}{}", base, wrong),
+            token: Some(token.clone()),
+            display: relay.display.clone(),
+        };
+        let sanitize = |text: &str| wrong_relay.sanitize(text).replace(wrong.as_str(), "<wrong-token>");
+
+        let ptr = moq_client_create();
+        let states = Box::<States>::default();
+        let url = CString::new(wrong_relay.url.as_str()).unwrap();
+        let start = Instant::now();
+        let result = unsafe {
+            moq_connect(ptr, url.as_ptr(), Some(on_state), &*states as *const States as *mut c_void)
+        };
+        let code = result.code;
+        let message = if result.message.is_null() {
+            String::new()
+        } else {
+            let text = unsafe { CStr::from_ptr(result.message) }.to_string_lossy().to_string();
+            unsafe { moq_free_str(result.message) };
+            text
+        };
+        println!(
+            "wrong token: moq_connect -> {:?} after {:.2?}: {}",
+            code,
+            start.elapsed(),
+            sanitize(&message)
+        );
+
+        let mut outcome = None;
+        if code != MoqResultCode::MoqOk {
+            outcome = Some("connect refused");
+        } else {
+            // Connected: see whether the relay ends the session or refuses to publish.
+            let namespace = unique_namespace();
+            let ns = CString::new(namespace.as_str()).unwrap();
+            let announce = unsafe { moq_announce_namespace(ptr, ns.as_ptr()) };
+            if !announce.message.is_null() {
+                unsafe { moq_free_str(announce.message) };
+            }
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(10) {
+                if !unsafe { moq_is_connected(ptr) } {
+                    outcome = Some("session ended after connect");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        println!("wrong token: states {:?}, outcome {:?}", states.list(), outcome);
+        unsafe {
+            let result = moq_disconnect(ptr);
+            if !result.message.is_null() {
+                moq_free_str(result.message);
+            }
+            moq_client_destroy(ptr);
+        }
+        assert!(outcome.is_some(), "relay accepted a modified token and kept the session for 10 s");
+    });
+}
+
+#[test]
+fn display_address_never_includes_a_path() {
+    assert_eq!(display_address("https://relay.example.com"), "https://relay.example.com:443");
+    assert_eq!(display_address("https://127.0.0.1:4443"), "https://127.0.0.1:4443");
+    assert_eq!(display_address("https://relay.example.com/SECRET"), "https://relay.example.com:443");
+    assert_eq!(display_address("https://user:pw@relay.example.com:8443/SECRET?x=1"), "https://relay.example.com:8443");
+}
