@@ -83,10 +83,31 @@ typedef enum {
 
 /**
  * Delivery mode for data transmission
+ *
+ * What a subscriber can rely on, in both modes: each payload is delivered
+ * at most once and, when delivered, whole and byte-exact (a payload whose
+ * stream was cut off is dropped, not delivered truncated). Not the order:
+ * payloads may arrive in a different order than they were published. If
+ * order matters, put a sequence number or timestamp in the payload.
+ *
+ * MOQ_DELIVERY_STREAM: every moq_publish_data() call is a new MoQ group,
+ *   sent on its own QUIC stream, at each hop. Each payload is retransmitted
+ *   until it arrives, but QUIC orders bytes within a stream, not across
+ *   streams, so two payloads published close together can arrive swapped
+ *   (seen against Cloudflare at 50 Hz). A payload can still be lost: when a
+ *   publisher, the relay or the subscriber falls too far behind, streams are
+ *   dropped (moq-transport ends a reader that is 1024 streams behind, and the
+ *   draft-18 build then subscribes again), and when the subscription is not
+ *   active.
+ * MOQ_DELIVERY_DATAGRAM: one QUIC datagram per payload (at most 1127 bytes in
+ *   the draft-18 build). Not retransmitted, not ordered, and handed on as
+ *   "latest only" inside moq-transport (at the publisher, the relay and the
+ *   subscriber): a datagram that arrives before the previous one was
+ *   handed on replaces it.
  */
 typedef enum {
-    MOQ_DELIVERY_DATAGRAM = 0,  // Lossy, for high-frequency updates
-    MOQ_DELIVERY_STREAM = 1,    // Reliable, for critical data
+    MOQ_DELIVERY_DATAGRAM = 0,  // Unreliable, unordered, latest-only
+    MOQ_DELIVERY_STREAM = 1,    // Retransmitted, but not ordered across payloads
 } MoqDeliveryMode;
 
 /* ───────────────────────────────────────────────
@@ -531,15 +552,15 @@ MOQ_API MoqResult moq_publish_data(
  *       The session then ends with MOQ_STATE_FAILED and the reason "relay
  *       closed the session: TOO_MANY_REQUESTS ..."; connect again.
  *       moq_is_subscribed() tells whether the subscription is active now.
- *       Data arrives only while it is active, in publish order within each
- *       active period. Every SUBSCRIBE carries the Largest Object filter
+ *       Data arrives only while it is active, not necessarily in publish
+ *       order (see MoqDeliveryMode). Every SUBSCRIBE carries the Largest Object filter
  *       ("start after the largest object you have"), so a new period starts
  *       with what the relay receives after it accepted the subscription, and
  *       objects published while the subscription was not active are not
  *       delivered later. What is not guaranteed:
  *       - When a subscription is the first to reach a publisher (the relay
  *         had no content of the track yet), the few objects the publisher
- *         still holds are delivered too, in order, before the live ones: on
+ *         still holds are delivered too, before the live ones: on
  *         a local moq-relay-ietf, 7 stream objects (140 ms at 50 Hz) or the
  *         one latest datagram, published just before the subscription.
  *       - No object was delivered twice across unsubscribe/resubscribe or

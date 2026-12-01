@@ -38,7 +38,10 @@ namespace per run; two namespaces stay isolated; an oversized datagram is
 refused while the track keeps delivering; unsubscribe then resubscribe;
 a second subscriber for the same track is refused; with a sender publishing
 continuously, a receiver that joins late and resubscribes twice gets every
-object once and in order (stream and datagram);
+object once (stream and datagram). Payloads are compared as sets: each
+published payload must arrive once and byte-exact, in any order, because
+neither mode orders payloads (stream mode sends each on its own QUIC
+stream); every check prints how many arrived out of publish order;
 a subscriber started 2 s before the announce is accepted once the track is
 published and then receives everything; a sender that is replaced, or that
 recreates its publisher, is picked up again from its first object and without
