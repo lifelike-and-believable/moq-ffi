@@ -313,6 +313,69 @@ fn first_bytes(payloads: &[Vec<u8>]) -> Vec<u8> {
     payloads.iter().map(|p| p.first().copied().unwrap_or(0)).collect()
 }
 
+/// What delivery guarantees, and what these tests may assert: each object
+/// at most once, and whole. Not order: in stream mode every publish is its
+/// own group on its own QUIC stream, and independent streams can arrive in
+/// either order; datagrams have no order either.
+///
+/// Checks that `received` holds exactly the objects of `expected`, each once
+/// and byte-exact, in any order, and returns how many of them arrived after
+/// an object published later (0 when in publish order). `label` names the
+/// case in the output, which always reports the count.
+fn assert_same_objects(label: &str, received: &[Vec<u8>], expected: &[Vec<u8>]) -> usize {
+    let position = |object: &Vec<u8>| expected.iter().position(|e| e == object);
+    let mut sorted_received = received.to_vec();
+    sorted_received.sort();
+    let mut sorted_expected = expected.to_vec();
+    sorted_expected.sort();
+    assert!(
+        sorted_received == sorted_expected,
+        "{}: received objects differ from those published: got {:?}, want {:?} (sequence bytes)",
+        label,
+        first_bytes(received),
+        first_bytes(expected)
+    );
+    let out_of_order = out_of_order_count(received.iter().filter_map(position));
+    println!("{}: {} objects, each once and intact; {} out of publish order", label, received.len(), out_of_order);
+    out_of_order
+}
+
+/// How many items arrived after an item that comes later in publish order.
+fn out_of_order_count<T: PartialOrd + Copy>(arrival: impl IntoIterator<Item = T>) -> usize {
+    let mut highest: Option<T> = None;
+    let mut count = 0;
+    for item in arrival {
+        match highest {
+            Some(h) if item < h => count += 1,
+            _ => highest = Some(item),
+        }
+    }
+    count
+}
+
+#[test]
+fn out_of_order_count_counts_late_arrivals() {
+    assert_eq!(out_of_order_count([1, 2, 3, 4]), 0);
+    assert_eq!(out_of_order_count([1, 3, 2, 4]), 1);
+    assert_eq!(out_of_order_count([44, 85, 87, 86, 88]), 1);
+    assert_eq!(out_of_order_count([3, 1, 2]), 2);
+}
+
+#[test]
+fn assert_same_objects_tolerates_reordering_only() {
+    let sent: Vec<Vec<u8>> = (1..=4u8).map(|k| payload(1, k, 8)).collect();
+    // The swap seen against Cloudflare (objects 86 and 87): accepted, counted.
+    let swapped = vec![sent[0].clone(), sent[2].clone(), sent[1].clone(), sent[3].clone()];
+    assert_eq!(assert_same_objects("swapped", &swapped, &sent), 1);
+    // A duplicate, a missing object or a changed byte still fails.
+    let duplicated = vec![sent[0].clone(), sent[1].clone(), sent[1].clone(), sent[3].clone()];
+    assert!(std::panic::catch_unwind(|| assert_same_objects("duplicated", &duplicated, &sent)).is_err());
+    let mut corrupted = sent.clone();
+    corrupted[2][5] ^= 1;
+    assert!(std::panic::catch_unwind(|| assert_same_objects("corrupted", &corrupted, &sent)).is_err());
+    assert!(std::panic::catch_unwind(|| assert_same_objects("missing", &sent[..3], &sent)).is_err());
+}
+
 /// Time for PUBLISH_NAMESPACE and SUBSCRIBE to settle at the relay.
 const SETTLE: Duration = Duration::from_millis(1500);
 const DELIVERY: Duration = Duration::from_secs(10);
@@ -337,7 +400,7 @@ fn pubsub_byte_exact(relay: Relay, mode: MoqDeliveryMode) {
     let got = subscription.wait_for(sent.len(), DELIVERY);
     let received = subscription.sink.take();
     println!("{:?}: published {}, received {}", mode, sent.len(), got);
-    assert_eq!(received, sent, "{:?}: received payloads differ from those published", mode);
+    assert_same_objects(&format!("{:?}", mode), &received, &sent);
 }
 
 #[test]
@@ -395,8 +458,9 @@ fn live_namespaces_are_isolated() {
         sub_b.wait_for(5, DELIVERY);
         let (got_a, got_b) = (sub_a.sink.take(), sub_b.sink.take());
         println!("namespace A received {}, namespace B received {}", got_a.len(), got_b.len());
-        assert_eq!(got_a, sent_a, "namespace A did not receive exactly its own payloads");
-        assert_eq!(got_b, sent_b, "namespace B did not receive exactly its own payloads");
+        // Each namespace exactly its own payloads (the two seeds never collide).
+        assert_same_objects("namespace A", &got_a, &sent_a);
+        assert_same_objects("namespace B", &got_b, &sent_b);
     });
 }
 
@@ -427,7 +491,7 @@ fn live_oversized_datagram_is_refused() {
         subscription.wait_for(2, DELIVERY);
         let received = subscription.sink.take();
         println!("received {} datagrams after the refused one", received.len());
-        assert_eq!(received, vec![first, last], "track did not keep delivering after the refused datagram");
+        assert_same_objects("datagrams around the refused one", &received, &[first, last]);
     });
 }
 
@@ -460,7 +524,8 @@ fn live_unsubscribe_then_resubscribe() {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_secs(1));
-        assert_eq!(first.sink.take(), batch1, "data arrived after unsubscribe, or the first batch was incomplete");
+        // Nothing published after the unsubscribe arrived on the first handle.
+        assert_same_objects("first subscription", &first.sink.take(), &batch1);
         assert!(unsafe { moq_is_connected(sub_client.ptr) }, "unsubscribe ended the session");
 
         let second = Subscription::new(&sub_client, &namespace, "primary");
@@ -472,7 +537,7 @@ fn live_unsubscribe_then_resubscribe() {
         }
         second.wait_for(3, DELIVERY);
         println!("first subscription {} payloads, second {}", first.sink.count(), second.sink.count());
-        assert_eq!(second.sink.take(), batch2, "resubscription did not receive the new payloads");
+        assert_same_objects("second subscription", &second.sink.take(), &batch2);
     });
 }
 
@@ -513,7 +578,7 @@ fn live_second_subscribe_to_a_track_is_refused() {
             std::thread::sleep(Duration::from_millis(50));
         }
         again.wait_for(3, DELIVERY);
-        assert!(again.sink.take() == sent, "resubscribed handle did not receive the payloads");
+        assert_same_objects("resubscribed handle", &again.sink.take(), &sent);
     });
 }
 
@@ -581,7 +646,18 @@ fn no_duplicates_across_resubscribe(relay: Relay, mode: MoqDeliveryMode) {
             received.last()
         );
         assert!(!received.is_empty(), "subscription {} received nothing", round);
-        assert!(received.windows(2).all(|w| w[0] < w[1]), "subscription {} out of order or repeated: {:?}", round, received);
+        // Strict: no object twice. Order is reported, not required (see
+        // assert_same_objects): stream-mode objects use separate streams.
+        let mut distinct = received.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), received.len(), "subscription {} received an object twice: {:?}", round, received);
+        println!(
+            "{:?} subscription {}: {} out of publish order",
+            mode,
+            round,
+            out_of_order_count(received.iter().copied())
+        );
         all.extend(received);
     }
     stop.store(true, Ordering::SeqCst);
@@ -650,11 +726,7 @@ fn live_subscribe_before_announce() {
         subscription.wait_for(sent.len(), DELIVERY);
         let received = subscription.sink.take();
         println!("published {} after acceptance, received {}", sent.len(), received.len());
-        assert!(
-            received == sent,
-            "payloads published after acceptance were not all delivered in order: got {:?}",
-            first_bytes(&received)
-        );
+        assert_same_objects("published after acceptance", &received, &sent);
     });
 }
 
@@ -734,12 +806,9 @@ fn publisher_restart_resumes(relay: Relay, mode: MoqDeliveryMode) {
         let received = subscription.sink.take();
         let expected: Vec<Vec<u8>> = batch1.into_iter().chain(batch2).chain(batch3).collect();
         println!("{:?}: received sequence {:?}", mode, first_bytes(&received));
-        assert!(
-            received == expected,
-            "expected each sender's payloads once, in order, from its first: got {:?}, want {:?}",
-            first_bytes(&received),
-            first_bytes(&expected)
-        );
+        // Every sender's payloads once, from its first; the senders are
+        // seconds apart, so only reordering within a sender's burst can occur.
+        assert_same_objects(&format!("{:?} across restarts", mode), &received, &expected);
     }
 }
 

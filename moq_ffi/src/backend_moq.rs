@@ -6126,6 +6126,22 @@ mod tests {
         }
 
         #[test]
+        fn test_objects_are_delivered_in_the_order_their_streams_arrived() {
+            // Streams (subgroups) reach the session in the order 2, 0, 1; each is
+            // complete. The library hands them on in that order: it does not sort
+            // by group, and it does not reorder what arrived in order.
+            let delivered = delivered_by_read_track(|mut subgroups| {
+                for group_id in [2u64, 0, 1] {
+                    let mut subgroup = subgroups
+                        .create(serve::Subgroup { group_id, subgroup_id: 0, priority: 127 })
+                        .unwrap();
+                    subgroup.write(bytes::Bytes::from(vec![group_id as u8; 8])).unwrap();
+                }
+            });
+            assert_eq!(delivered, vec![vec![2u8; 8], vec![0u8; 8], vec![1u8; 8]]);
+        }
+
+        #[test]
         fn test_an_object_cut_short_is_not_delivered() {
             // The stream is reset after 4 of an object's 10 bytes (a sender that
             // went away, or a relay dropping a lagging stream).
