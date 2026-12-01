@@ -540,8 +540,22 @@ async fn run_session(
     report_session_end_from_task(client, gate, generation, state, reason, secrets).await;
 }
 
+// EXPERIMENT (burst loss): stream mode keeps one open group and writes
+// successive payloads as its objects, starting a new group after
+// MOQ_FFI_EXP_GROUP_OBJS objects or MOQ_FFI_EXP_GROUP_MS milliseconds
+// (both 0 or unset: one group per payload, the release behaviour).
+struct OpenGroup {
+    writer: serve::SubgroupWriter,
+    objects: u32,
+    started: std::time::Instant,
+}
+
+fn exp_env(name: &str) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 enum PublisherMode {
-    Subgroups(serve::SubgroupsWriter),
+    Subgroups(serve::SubgroupsWriter, Option<OpenGroup>),
     Datagrams(serve::DatagramsWriter),
 }
 
@@ -1849,7 +1863,7 @@ unsafe fn moq_create_publisher_ex_impl(
             #[cfg(feature = "with_moq_draft18")]
             let subgroups_result = track.subgroups();
             match subgroups_result {
-                Ok(s) => PublisherMode::Subgroups(s),
+                Ok(s) => PublisherMode::Subgroups(s, None),
                 Err(e) => {
                     set_last_error(format!("Failed to create subgroups writer: {}", e));
                     return std::ptr::null_mut();
@@ -2064,7 +2078,41 @@ unsafe fn moq_publish_data_impl(
                     log::debug!("Published {} bytes to {:?}/{} via datagram", data_len, namespace, track_name);
                 })
         }
-        PublisherMode::Subgroups(subgroups) => {
+        PublisherMode::Subgroups(subgroups, open) => {
+            let max_objs = exp_env("MOQ_FFI_EXP_GROUP_OBJS") as u32;
+            let max_ms = exp_env("MOQ_FFI_EXP_GROUP_MS");
+            if max_objs > 0 || max_ms > 0 {
+                let expired = open.as_ref().is_some_and(|g| {
+                    (max_objs > 0 && g.objects >= max_objs)
+                        || (max_ms > 0 && g.started.elapsed().as_millis() as u64 >= max_ms)
+                });
+                if expired {
+                    *open = None; // drop: FIN on the group's stream
+                }
+                if open.is_none() {
+                    match subgroups.append(127) {
+                        Ok(writer) => *open = Some(OpenGroup { writer, objects: 0, started: std::time::Instant::now() }),
+                        Err(e) => {
+                            let e = describe_subgroup_error(&e.to_string());
+                            set_last_error(e.clone());
+                            return make_error_result(MoqResultCode::MoqErrorInternal, &e);
+                        }
+                    }
+                }
+                let group = open.as_mut().expect("opened above");
+                group.objects += 1;
+                let r = group.writer.write(data_bytes).map_err(|e| format!("Failed to write to subgroup: {}", e));
+                if r.is_err() {
+                    *open = None;
+                }
+                return match r {
+                    Ok(()) => make_ok_result(),
+                    Err(e) => {
+                        set_last_error(e.clone());
+                        make_error_result(MoqResultCode::MoqErrorInternal, &e)
+                    }
+                };
+            }
             // Following moq-pub pattern:
             // 1. Create a new subgroup with append(priority)
             // 2. Write data to it with write()
