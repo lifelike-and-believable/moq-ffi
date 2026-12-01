@@ -3413,6 +3413,26 @@ fn start_subscription(
     Box::into_raw(Box::new(MoqSubscriber { inner }))
 }
 
+/// Reads an object's payload into `$buf`; false if the object ended with an
+/// error before its payload was complete (its stream was reset: the sender
+/// went away, or a relay dropped a stream that fell behind). Such an object
+/// must not be delivered: the callback would get a truncated payload. A macro
+/// because the two object reader types share no trait.
+macro_rules! read_whole_object {
+    ($object:expr, $buf:expr, $label:expr) => {
+        loop {
+            match $object.read().await {
+                Ok(Some(chunk)) => $buf.extend_from_slice(&chunk),
+                Ok(None) => break true,
+                Err(e) => {
+                    log::debug!("Dropping incomplete object on {} ({} bytes read): {}", $label, $buf.len(), e);
+                    break false;
+                }
+            }
+        }
+    };
+}
+
 /// Reads every object of a subscribed track until the track ends and hands
 /// each non-empty payload to `deliver`, following the moq-sub pattern.
 async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u8])) {
@@ -3435,10 +3455,7 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
                 while let Ok(Some(mut object)) = group.next().await {
                     log::trace!("Received object {} in group {}", object.object_id, group.group_id);
                     let mut buf = Vec::with_capacity(object.size);
-                    while let Ok(Some(chunk)) = object.read().await {
-                        buf.extend_from_slice(&chunk);
-                    }
-                    if !buf.is_empty() {
+                    if read_whole_object!(object, buf, label) && !buf.is_empty() {
                         deliver(&buf);
                     }
                 }
@@ -3450,10 +3467,7 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
             while let Ok(Some(mut group)) = stream.next().await {
                 while let Ok(Some(mut object)) = group.next().await {
                     let mut buf = Vec::new();
-                    while let Ok(Some(chunk)) = object.read().await {
-                        buf.extend_from_slice(&chunk);
-                    }
-                    if !buf.is_empty() {
+                    if read_whole_object!(object, buf, label) && !buf.is_empty() {
                         deliver(&buf);
                     }
                 }
@@ -6094,6 +6108,39 @@ mod tests {
                     end_group_id: None,
                 })
             );
+        }
+
+        /// Runs read_track over a track fed by `feed` and returns the payloads delivered.
+        fn delivered_by_read_track(feed: impl FnOnce(serve::SubgroupsWriter)) -> Vec<Vec<u8>> {
+            let (writer, reader) = serve::Track::new(TrackNamespace::from_utf8_path("test/ns"), "primary").produce();
+            feed(writer.subgroups().unwrap());
+            let delivered: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+            RUNTIME.block_on(async {
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    read_track(reader, "test", |buf| delivered.lock().unwrap().push(buf.to_vec())),
+                )
+                .await;
+            });
+            delivered.into_inner().unwrap()
+        }
+
+        #[test]
+        fn test_an_object_cut_short_is_not_delivered() {
+            // The stream is reset after 4 of an object's 10 bytes (a sender that
+            // went away, or a relay dropping a lagging stream).
+            let delivered = delivered_by_read_track(|mut subgroups| {
+                let mut whole = subgroups.append(127).unwrap();
+                whole.write(bytes::Bytes::from(vec![1u8; 10])).unwrap();
+                drop(whole);
+
+                let mut cut = subgroups.append(127).unwrap();
+                let mut object = cut.create(10, None).unwrap();
+                object.write(bytes::Bytes::from(vec![2u8; 4])).unwrap();
+                let _ = object.close(serve::ServeError::Cancel);
+                let _ = cut.close(serve::ServeError::Cancel);
+            });
+            assert_eq!(delivered, vec![vec![1u8; 10]], "a truncated object reached the callback");
         }
 
         #[test]
