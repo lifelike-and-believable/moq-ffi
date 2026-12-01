@@ -6258,7 +6258,10 @@ mod tests {
                 let mut cut = subgroups.append(127).unwrap();
                 let mut object = cut.create(10, None).unwrap();
                 object.write(bytes::Bytes::from(vec![2u8; 4])).unwrap();
-                let _ = object.close(serve::ServeError::Cancel);
+                // Dropped before its 10 bytes were written: the writer's Drop
+                // ends the object with an error, as a reset stream does.
+                // (close() refuses an incomplete object and leaves it to Drop.)
+                drop(object);
                 let _ = cut.close(serve::ServeError::Cancel);
             });
             assert_eq!(delivered, vec![vec![1u8; 10]], "a truncated object reached the callback");
@@ -6471,7 +6474,10 @@ mod tests {
                 }
                 let mut object = cut.create(10, None).unwrap();
                 object.write(bytes::Bytes::from(vec![6u8; 4])).unwrap();
-                let _ = object.close(serve::ServeError::Cancel);
+                // Dropped before its 10 bytes were written: the writer's Drop
+                // ends the object with an error, as a reset stream does.
+                // (close() refuses an incomplete object and leaves it to Drop.)
+                drop(object);
                 let _ = cut.close(serve::ServeError::Cancel);
             });
             let expected: Vec<Vec<u8>> = (1..=5u8).map(|k| vec![k; 10]).collect();
