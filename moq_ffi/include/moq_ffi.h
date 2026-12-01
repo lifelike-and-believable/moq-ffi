@@ -90,6 +90,13 @@ typedef enum {
  * only as described for stream mode below. If order matters across all
  * payloads, put a sequence number or timestamp in the payload.
  *
+ * Size: a subscriber delivers payloads of up to 16 MiB (16,777,216 bytes).
+ * A larger one is dropped with a warning in the log and the subscription
+ * goes on; the publisher is not told. moq_publish_data() does not check the
+ * size, so keep payloads below this limit. The size a payload announces on
+ * the wire is not trusted: the subscriber reserves at most 64 KiB before
+ * the bytes arrive.
+ *
  * MOQ_DELIVERY_STREAM (draft 18): successive payloads are the objects of a
  *   MoQ group, and each group is sent on one QUIC stream at each hop. A group
  *   starts with a payload, takes the payloads published in the next 20 ms,

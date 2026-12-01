@@ -3518,15 +3518,38 @@ fn start_subscription(
     Box::into_raw(Box::new(MoqSubscriber { inner }))
 }
 
+/// Largest object payload a subscriber delivers. moq-transport sets no limit
+/// on what a peer may send as one object; this keeps one object from growing
+/// the subscriber's buffer without end. Far above what this library is used
+/// for (frames of a few KB, control messages up to 1,100 bytes, audio
+/// packets; objects of 1 MB were tested).
+const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most a subscriber reserves for an object before its bytes arrive. The size
+/// an object announces comes from the peer, so it only guides the first
+/// allocation: covers the usual payloads at once; larger ones grow as their
+/// bytes arrive.
+const MAX_OBJECT_PREALLOCATION: usize = 64 * 1024;
+
+/// An empty buffer for an object that announces `size` bytes.
+fn object_buffer(size: usize) -> Vec<u8> {
+    Vec::with_capacity(size.min(MAX_OBJECT_PREALLOCATION))
+}
+
 /// Reads an object's payload into `$buf`; false if the object ended with an
 /// error before its payload was complete (its stream was reset: the sender
-/// went away, or a relay dropped a stream that fell behind). Such an object
-/// must not be delivered: the callback would get a truncated payload. A macro
-/// because the two object reader types share no trait.
+/// went away, or a relay dropped a stream that fell behind), or if it is
+/// larger than MAX_OBJECT_BYTES. Such an object must not be delivered: the
+/// callback would get a truncated payload. A macro because the two object
+/// reader types share no trait.
 macro_rules! read_whole_object {
     ($object:expr, $buf:expr, $label:expr) => {
         loop {
             match $object.read().await {
+                Ok(Some(chunk)) if $buf.len() + chunk.len() > MAX_OBJECT_BYTES => {
+                    log::warn!("Dropping an object on {} larger than {} bytes", $label, MAX_OBJECT_BYTES);
+                    break false;
+                }
                 Ok(Some(chunk)) => $buf.extend_from_slice(&chunk),
                 Ok(None) => break true,
                 Err(e) => {
@@ -3559,7 +3582,7 @@ async fn read_track(track: serve::TrackReader, label: &str, deliver: impl Fn(&[u
                 log::trace!("Received group {} for {}", group.group_id, label);
                 while let Ok(Some(mut object)) = group.next().await {
                     log::trace!("Received object {} in group {}", object.object_id, group.group_id);
-                    let mut buf = Vec::with_capacity(object.size);
+                    let mut buf = object_buffer(object.size);
                     if read_whole_object!(object, buf, label) && !buf.is_empty() {
                         deliver(&buf);
                     }
@@ -6265,6 +6288,53 @@ mod tests {
                 let _ = cut.close(serve::ServeError::Cancel);
             });
             assert_eq!(delivered, vec![vec![1u8; 10]], "a truncated object reached the callback");
+        }
+
+        #[test]
+        fn test_an_object_announcing_a_huge_size_is_not_preallocated() {
+            // A peer announces an object of usize::MAX bytes and sends 10 of
+            // them. Reserving the announced size up front panicked ("capacity
+            // overflow"); a size that does fit usize but not in memory aborts
+            // the process. The incomplete object is not delivered; the track
+            // goes on.
+            let delivered = delivered_by_read_track(|mut subgroups| {
+                let mut huge = subgroups.append(127).unwrap();
+                let mut object = huge.create(usize::MAX, None).unwrap();
+                object.write(bytes::Bytes::from(vec![1u8; 10])).unwrap();
+                drop(object);
+                drop(huge);
+
+                let mut next = subgroups.append(127).unwrap();
+                next.write(bytes::Bytes::from(vec![2u8; 10])).unwrap();
+            });
+            assert_eq!(delivered, vec![vec![2u8; 10]]);
+        }
+
+        #[test]
+        fn test_an_object_larger_than_the_limit_is_dropped_and_the_track_goes_on() {
+            let delivered = delivered_by_read_track(|mut subgroups| {
+                let mut big = subgroups.append(127).unwrap();
+                let size = MAX_OBJECT_BYTES + 1;
+                let mut object = big.create(size, None).unwrap();
+                let chunk = bytes::Bytes::from(vec![1u8; 1024 * 1024]);
+                let mut written = 0;
+                while written < size {
+                    let part = chunk.slice(..(size - written).min(chunk.len()));
+                    written += part.len();
+                    object.write(part).unwrap();
+                }
+                drop(object);
+                drop(big);
+
+                let mut at_limit = subgroups.append(127).unwrap();
+                at_limit.write(bytes::Bytes::from(vec![2u8; MAX_OBJECT_BYTES])).unwrap();
+                drop(at_limit);
+
+                let mut next = subgroups.append(127).unwrap();
+                next.write(bytes::Bytes::from(vec![3u8; 10])).unwrap();
+            });
+            let sizes: Vec<(u8, usize)> = delivered.iter().map(|p| (p[0], p.len())).collect();
+            assert_eq!(sizes, vec![(2, MAX_OBJECT_BYTES), (3, 10)]);
         }
 
         /// What a subscriber sees of a stream-mode group next.
