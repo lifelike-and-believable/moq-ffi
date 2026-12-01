@@ -1012,3 +1012,130 @@ fn display_address_never_includes_a_path() {
     assert_eq!(display_address("https://relay.example.com/SECRET"), "https://relay.example.com:443");
     assert_eq!(display_address("https://user:pw@relay.example.com:8443/SECRET?x=1"), "https://relay.example.com:8443");
 }
+
+/// Publishes `payloads` with no pause between them and checks the publish
+/// results.
+fn publish_back_to_back(relay: &Relay, publisher: &Publisher, payloads: &[Vec<u8>]) {
+    for p in payloads {
+        let (code, message) = describe(relay, publisher.publish(p, MoqDeliveryMode::MoqDeliveryStream));
+        assert_eq!(code, MoqResultCode::MoqOk, "publish failed: {}", message);
+    }
+}
+
+/// Burst payloads: sequence byte `k` first, lengths 16 to about 1,100 bytes.
+fn burst_payloads(seed: u8, first: u8, count: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|i| first + i as u8).map(|k| payload(seed, k, 16 + (k as usize * 37) % 1100)).collect()
+}
+
+/// Prints "received K of N" and the sequence bytes that arrived, sorted.
+fn report_burst(label: &str, received: &[Vec<u8>], sent: &[Vec<u8>]) {
+    let mut arrived = first_bytes(received);
+    arrived.sort_unstable();
+    println!("{}: received {} of {}; sequence bytes arrived: {:?}", label, received.len(), sent.len(), arrived);
+}
+
+/// Wait for a subscription that has been accepted: the plugin's receivers
+/// subscribe long before anything is published.
+const ACCEPTED_IDLE: Duration = Duration::from_millis(500);
+/// Delivery wait for a burst; returns early once everything has arrived.
+const BURST_DELIVERY: Duration = Duration::from_secs(8);
+
+/// One stream-mode case: `tracks` tracks of a fresh namespace, each
+/// subscribed and accepted before anything is published; with `warm`, one
+/// object first that must arrive before the burst; then `n` payloads per
+/// track back to back. Every payload must arrive once and intact. Reports
+/// every track before asserting.
+fn burst_case(relay: &Relay, label: &str, tracks: &[&str], n: usize, warm: bool) {
+    let namespace = unique_namespace();
+    println!("{}: namespace {}", label, namespace);
+    let pub_client = Client::connect(relay, "pub");
+    let sub_client = Client::connect(relay, "sub");
+    announce(relay, &pub_client, &namespace);
+    let publishers: Vec<Publisher> =
+        tracks.iter().map(|t| Publisher::new(&pub_client, &namespace, t, MoqDeliveryMode::MoqDeliveryStream)).collect();
+    std::thread::sleep(SETTLE);
+    let subscriptions: Vec<Subscription> = tracks.iter().map(|t| Subscription::new(&sub_client, &namespace, t)).collect();
+    for (track, subscription) in tracks.iter().zip(&subscriptions) {
+        assert!(subscription.wait_active(RESUBSCRIBE), "{}: subscription to {} was not accepted", label, track);
+    }
+    std::thread::sleep(ACCEPTED_IDLE);
+
+    let mut first = 1u8;
+    if warm {
+        let warm_payloads = burst_payloads(9, first, 1);
+        for publisher in &publishers {
+            publish_back_to_back(relay, publisher, &warm_payloads);
+        }
+        for (track, subscription) in tracks.iter().zip(&subscriptions) {
+            subscription.wait_for(1, DELIVERY);
+            assert_same_objects(&format!("{} {} warm-up object", label, track), &subscription.sink.take(), &warm_payloads);
+        }
+        first += 1;
+    }
+
+    let sent = burst_payloads(9, first, n);
+    for publisher in &publishers {
+        publish_back_to_back(relay, publisher, &sent);
+    }
+    // The warm-up object arrived (checked above) before the burst was published.
+    let before = usize::from(warm);
+    for subscription in &subscriptions {
+        subscription.wait_for(before + n, BURST_DELIVERY);
+    }
+    let results: Vec<(String, Vec<Vec<u8>>)> = tracks
+        .iter()
+        .zip(&subscriptions)
+        .map(|(track, subscription)| {
+            let received: Vec<Vec<u8>> = subscription.sink.take().into_iter().skip(before).collect();
+            let label = format!("{} track {} burst of {}", label, track, n);
+            report_burst(&label, &received, &sent);
+            (label, received)
+        })
+        .collect();
+    for (label, received) in &results {
+        assert_same_objects(label, received, &sent);
+    }
+}
+
+/// The plugin's case: the receiver is subscribed and accepted before the
+/// sender publishes, and the first data on the track is a burst published
+/// back to back (a hitch, a reconnect's backlog, several control messages in
+/// one tick). Required: every payload arrives once and intact.
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_cold_burst_arrives_whole() {
+    bounded("live_cold_burst_arrives_whole", |relay| {
+        // Both sizes run before either is asserted, so the output shows both.
+        let outcomes: Vec<_> = [20usize, 100]
+            .iter()
+            .map(|&n| {
+                let label = format!("cold burst of {}", n);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| burst_case(&relay, &label, &["primary"], n, false)))
+            })
+            .collect();
+        for outcome in outcomes {
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+}
+
+/// One object first, delivered, then a burst of 100 back to back.
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_warm_burst_arrives_whole() {
+    bounded("live_warm_burst_arrives_whole", |relay| {
+        burst_case(&relay, "warm burst", &["primary"], 100, true);
+    });
+}
+
+/// Three tracks on one client (the plugin's mocap, audio and control), a
+/// cold burst of 20 on each.
+#[test]
+#[ignore = "live relay: set MOQ_FFI_TEST_RELAY_URL and run with --ignored"]
+fn live_cold_burst_on_three_tracks_arrives_whole() {
+    bounded("live_cold_burst_on_three_tracks_arrives_whole", |relay| {
+        burst_case(&relay, "three tracks", &["mocap", "audio", "control"], 20, false);
+    });
+}
