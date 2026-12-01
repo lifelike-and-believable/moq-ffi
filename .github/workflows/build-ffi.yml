@@ -266,20 +266,6 @@ jobs:
           cd moq_ffi
           cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
 
-      # EXPERIMENT (claude/burst-loss only): the same suite with stream-mode
-      # payloads grouped into 100 ms groups (MOQ_FFI_EXP_GROUP_MS), so one
-      # run shows the relay's cold-burst behaviour with and without it.
-      - name: Run live relay tests (EXPERIMENT, 100 ms groups)
-        if: ${{ !cancelled() && steps.token.outputs.present == 'true' }}
-        shell: bash
-        env:
-          MOQ_FFI_TEST_RELAY_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_TOKEN }}
-          MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN: ${{ secrets.MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN }}
-          MOQ_FFI_EXP_GROUP_MS: '100'
-        run: |
-          cd moq_ffi
-          cargo test --locked --features with_moq_draft18 --test relay_integration_draft18 -- --ignored --nocapture --test-threads=1
-
   c-cpp-tests-linux:
     name: C/C++ Tests (Linux)
     runs-on: ubuntu-latest
