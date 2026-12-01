@@ -321,12 +321,14 @@ The library supports two delivery modes for publishing data:
 
 - `MOQ_DELIVERY_DATAGRAM`: Lossy, low-latency delivery over QUIC datagrams
   - Best for high-frequency updates (e.g., real-time motion data, audio samples)
-  - Lower overhead but may experience packet loss
+  - Lower overhead; not retransmitted, not ordered, and handed on latest-only (a datagram can replace the previous one before it was delivered)
   - Specify when creating publisher: `moq_create_publisher_ex(client, namespace, track, MOQ_DELIVERY_DATAGRAM)`
   
-- `MOQ_DELIVERY_STREAM`: Reliable, ordered delivery over QUIC streams
-  - Best for critical data that must arrive (e.g., video keyframes, metadata)
-  - Higher latency but guaranteed delivery
+- `MOQ_DELIVERY_STREAM`: Retransmitted delivery over QUIC streams
+  - Best for data that should arrive (e.g., keyframes, metadata, control)
+  - Draft 18: successive payloads are the objects of a MoQ group that stays open 20 ms and then ends (also when nothing more is published); each group is one QUIC stream. Payloads of one group arrive in publish order; across groups the order is not guaranteed, so put a sequence number or timestamp in the payload if order matters. A lost packet holds up the rest of its group, and the groups after it, by about one round trip. Draft 07 and 14 builds: one group and stream per payload, no order
+  - A burst published back to back arrives whole, also as the first data of a subscription (v0.2.0 cut such a burst to its newest 8 payloads; see `MoqDeliveryMode` in `moq_ffi.h`)
+  - Payloads can still be dropped when a publisher, relay or subscriber falls far behind, when a group's stream is reset, or while a subscription is not active
   - Default mode when using `moq_create_publisher()`
 
 **Note**: The delivery mode is set when creating the publisher and applies to all data published through that publisher. WebTransport over QUIC provides both mechanisms seamlessly.
