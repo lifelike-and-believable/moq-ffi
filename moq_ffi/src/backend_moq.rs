@@ -540,22 +540,84 @@ async fn run_session(
     report_session_end_from_task(client, gate, generation, state, reason, secrets).await;
 }
 
-// EXPERIMENT (burst loss): stream mode keeps one open group and writes
-// successive payloads as its objects, starting a new group after
-// MOQ_FFI_EXP_GROUP_OBJS objects or MOQ_FFI_EXP_GROUP_MS milliseconds
-// (both 0 or unset: one group per payload, the release behaviour).
-struct OpenGroup {
-    writer: serve::SubgroupWriter,
-    objects: u32,
-    started: std::time::Instant,
+/// How long a stream-mode group stays open (draft 18). A burst published
+/// within this time is one group, so it cannot be cut to the newest 8 (see
+/// StreamGroups); that needs more than 8 groups, here at least 160 ms of
+/// publishing, to reach a relay before it picks the track up. Kept short
+/// because moq-transport hands a publisher's first subscriber the newest 8
+/// groups it holds: at 20 ms that is about 150-250 ms of earlier objects on
+/// a continuous track (v0.2.0, one group per payload: 8 payloads), at 100 ms
+/// it was about 850 ms.
+#[cfg(feature = "with_moq_draft18")]
+const GROUP_DURATION: Duration = Duration::from_millis(20);
+
+/// A stream-mode publisher's track (draft 18). Successive payloads are the
+/// objects of one group, sent on that group's one QUIC stream; a new group
+/// starts once the open one is GROUP_DURATION old, and the open group ends
+/// at that time even when nothing more is published.
+///
+/// Why not one group per payload: a relay (and a moq-transport subscriber)
+/// creates a track's reader when the track's first stream arrives, and until
+/// its serving task picks that reader up, moq-transport 0.17.1 keeps only the
+/// newest 8 groups (MAX_UNCLAIMED_HISTORY in serve/subgroup.rs). A burst of
+/// more than 8 payloads at the start of a subscription lost all but the last
+/// 8. A burst now fits in one or two groups.
+#[cfg(feature = "with_moq_draft18")]
+struct StreamGroups {
+    subgroups: serve::SubgroupsWriter,
+    open: Option<OpenGroup>,
+    // Groups opened so far; numbers the open group for its end timer
+    opened: u64,
 }
 
-fn exp_env(name: &str) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+#[cfg(feature = "with_moq_draft18")]
+struct OpenGroup {
+    writer: serve::SubgroupWriter,
+    ends_at: std::time::Instant,
+    number: u64,
+}
+
+#[cfg(feature = "with_moq_draft18")]
+impl StreamGroups {
+    fn new(subgroups: serve::SubgroupsWriter) -> Self {
+        StreamGroups { subgroups, open: None, opened: 0 }
+    }
+
+    /// Writes `payload` as the next object. When it opened a group, returns
+    /// that group's number and end time, for end_group.
+    fn write(&mut self, payload: bytes::Bytes, now: std::time::Instant) -> Result<Option<(u64, std::time::Instant)>, serve::ServeError> {
+        if self.open.as_ref().is_some_and(|group| now >= group.ends_at) {
+            self.open = None; // ends the group: its stream is finished
+        }
+        let mut opened = None;
+        if self.open.is_none() {
+            let writer = self.subgroups.append(127)?;
+            self.opened += 1;
+            let ends_at = now + GROUP_DURATION;
+            self.open = Some(OpenGroup { writer, ends_at, number: self.opened });
+            opened = Some((self.opened, ends_at));
+        }
+        let group = self.open.as_mut().expect("a group is open");
+        if let Err(e) = group.writer.write(payload) {
+            self.open = None;
+            return Err(e);
+        }
+        Ok(opened)
+    }
+
+    /// Ends group `number` if it is still the open one.
+    fn end_group(&mut self, number: u64) {
+        if self.open.as_ref().is_some_and(|group| group.number == number) {
+            self.open = None;
+        }
+    }
 }
 
 enum PublisherMode {
-    Subgroups(serve::SubgroupsWriter, Option<OpenGroup>),
+    #[cfg(feature = "with_moq_draft18")]
+    Subgroups(StreamGroups),
+    #[cfg(not(feature = "with_moq_draft18"))]
+    Subgroups(serve::SubgroupsWriter),
     Datagrams(serve::DatagramsWriter),
 }
 
@@ -1863,7 +1925,10 @@ unsafe fn moq_create_publisher_ex_impl(
             #[cfg(feature = "with_moq_draft18")]
             let subgroups_result = track.subgroups();
             match subgroups_result {
-                Ok(s) => PublisherMode::Subgroups(s, None),
+                #[cfg(feature = "with_moq_draft18")]
+                Ok(s) => PublisherMode::Subgroups(StreamGroups::new(s)),
+                #[cfg(not(feature = "with_moq_draft18"))]
+                Ok(s) => PublisherMode::Subgroups(s),
                 Err(e) => {
                     set_last_error(format!("Failed to create subgroups writer: {}", e));
                     return std::ptr::null_mut();
@@ -2078,41 +2143,19 @@ unsafe fn moq_publish_data_impl(
                     log::debug!("Published {} bytes to {:?}/{} via datagram", data_len, namespace, track_name);
                 })
         }
-        PublisherMode::Subgroups(subgroups, open) => {
-            let max_objs = exp_env("MOQ_FFI_EXP_GROUP_OBJS") as u32;
-            let max_ms = exp_env("MOQ_FFI_EXP_GROUP_MS");
-            if max_objs > 0 || max_ms > 0 {
-                let expired = open.as_ref().is_some_and(|g| {
-                    (max_objs > 0 && g.objects >= max_objs)
-                        || (max_ms > 0 && g.started.elapsed().as_millis() as u64 >= max_ms)
-                });
-                if expired {
-                    *open = None; // drop: FIN on the group's stream
+        #[cfg(feature = "with_moq_draft18")]
+        PublisherMode::Subgroups(groups) => match groups.write(data_bytes, std::time::Instant::now()) {
+            Ok(opened) => {
+                if let Some((number, ends_at)) = opened {
+                    end_group_at(Arc::downgrade(&publisher_ref.inner), number, ends_at);
                 }
-                if open.is_none() {
-                    match subgroups.append(127) {
-                        Ok(writer) => *open = Some(OpenGroup { writer, objects: 0, started: std::time::Instant::now() }),
-                        Err(e) => {
-                            let e = describe_subgroup_error(&e.to_string());
-                            set_last_error(e.clone());
-                            return make_error_result(MoqResultCode::MoqErrorInternal, &e);
-                        }
-                    }
-                }
-                let group = open.as_mut().expect("opened above");
-                group.objects += 1;
-                let r = group.writer.write(data_bytes).map_err(|e| format!("Failed to write to subgroup: {}", e));
-                if r.is_err() {
-                    *open = None;
-                }
-                return match r {
-                    Ok(()) => make_ok_result(),
-                    Err(e) => {
-                        set_last_error(e.clone());
-                        make_error_result(MoqResultCode::MoqErrorInternal, &e)
-                    }
-                };
+                log::debug!("Published {} bytes to {:?}/{} via subgroup", data_len, namespace, track_name);
+                Ok(())
             }
+            Err(e) => Err(describe_subgroup_error(&e.to_string())),
+        },
+        #[cfg(not(feature = "with_moq_draft18"))]
+        PublisherMode::Subgroups(subgroups) => {
             // Following moq-pub pattern:
             // 1. Create a new subgroup with append(priority)
             // 2. Write data to it with write()
@@ -2141,6 +2184,20 @@ unsafe fn moq_publish_data_impl(
             make_error_result(MoqResultCode::MoqErrorInternal, &e)
         }
     }
+}
+
+/// Ends stream-mode group `number` of `publisher` at `ends_at`, unless the
+/// publisher is gone (its groups ended with it) or has moved on to another group.
+#[cfg(feature = "with_moq_draft18")]
+fn end_group_at(publisher: std::sync::Weak<Mutex<PublisherInner>>, number: u64, ends_at: std::time::Instant) {
+    RUNTIME.spawn(async move {
+        tokio::time::sleep_until(ends_at.into()).await;
+        let Some(publisher) = publisher.upgrade() else { return };
+        let mut inner = publisher.lock().unwrap_or_else(|p| p.into_inner());
+        if let PublisherMode::Subgroups(groups) = &mut inner.mode {
+            groups.end_group(number);
+        }
+    });
 }
 
 /* ───────────────────────────────────────────────
@@ -6205,6 +6262,220 @@ mod tests {
                 let _ = cut.close(serve::ServeError::Cancel);
             });
             assert_eq!(delivered, vec![vec![1u8; 10]], "a truncated object reached the callback");
+        }
+
+        /// What a subscriber sees of a stream-mode group next.
+        #[derive(Debug, PartialEq)]
+        enum GroupEvent {
+            Object(Vec<u8>),
+            Ended,
+            StillOpen,
+        }
+
+        /// The next object of `group`, its end, or StillOpen when neither comes within `wait`.
+        fn next_in_group(group: &mut serve::SubgroupReader, wait: Duration) -> GroupEvent {
+            RUNTIME.block_on(async {
+                match timeout(wait, group.next()).await {
+                    Err(_) => GroupEvent::StillOpen,
+                    Ok(Ok(None)) | Ok(Err(_)) => GroupEvent::Ended,
+                    Ok(Ok(Some(mut object))) => {
+                        let mut buf = Vec::new();
+                        while let Ok(Some(chunk)) = object.read().await {
+                            buf.extend_from_slice(&chunk);
+                        }
+                        GroupEvent::Object(buf)
+                    }
+                }
+            })
+        }
+
+        /// The track's next group (subgroup), waiting at most a second.
+        fn next_group(groups: &mut serve::SubgroupsReader) -> serve::SubgroupReader {
+            RUNTIME
+                .block_on(async { timeout(Duration::from_secs(1), groups.next()).await })
+                .expect("no group within a second")
+                .expect("track ended")
+                .expect("no more groups")
+        }
+
+        fn subgroups_of(reader: &serve::TrackReader) -> serve::SubgroupsReader {
+            match RUNTIME.block_on(reader.mode()).unwrap() {
+                serve::TrackReaderMode::Subgroups(groups) => groups,
+                _ => panic!("not a subgroups track"),
+            }
+        }
+
+        fn test_track() -> (serve::SubgroupsWriter, serve::TrackReader) {
+            let (writer, reader) = serve::Track::new(TrackNamespace::from_utf8_path("test/ns"), "primary").produce();
+            (writer.subgroups().unwrap(), reader)
+        }
+
+        fn object(k: u8) -> bytes::Bytes {
+            bytes::Bytes::from(vec![k; 16])
+        }
+
+        #[test]
+        fn test_stream_payloads_share_a_group_until_its_time_is_up() {
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let t0 = std::time::Instant::now();
+            let first = groups.write(object(1), t0).unwrap();
+            assert_eq!(first, Some((1, t0 + GROUP_DURATION)), "the first payload opens group 1");
+            assert_eq!(groups.write(object(2), t0 + GROUP_DURATION / 2).unwrap(), None);
+            assert_eq!(groups.write(object(3), t0 + GROUP_DURATION - Duration::from_millis(1)).unwrap(), None);
+            let later = t0 + GROUP_DURATION;
+            assert_eq!(groups.write(object(4), later).unwrap(), Some((2, later + GROUP_DURATION)), "a full group rotates");
+
+            let mut track = subgroups_of(&reader);
+            let mut group = next_group(&mut track);
+            assert_eq!(group.group_id, 0);
+            let short = Duration::from_millis(200);
+            for k in 1..=3 {
+                assert_eq!(next_in_group(&mut group, short), GroupEvent::Object(vec![k; 16]));
+            }
+            assert_eq!(next_in_group(&mut group, short), GroupEvent::Ended, "the rotated group was not ended");
+            let mut second = next_group(&mut track);
+            assert_eq!(second.group_id, 1);
+            assert_eq!(next_in_group(&mut second, short), GroupEvent::Object(vec![4; 16]));
+            assert_eq!(next_in_group(&mut second, short), GroupEvent::StillOpen);
+        }
+
+        #[test]
+        fn test_a_burst_before_the_reader_claims_the_track_arrives_whole() {
+            // The relay's case: the track's reader is picked up only after the
+            // burst was written. One group per payload kept only the newest 8.
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let now = std::time::Instant::now();
+            for k in 1..=100u8 {
+                groups.write(object(k), now).unwrap();
+            }
+            let mut track = subgroups_of(&reader);
+            let mut group = next_group(&mut track);
+            let mut received = Vec::new();
+            while let GroupEvent::Object(payload) = next_in_group(&mut group, Duration::from_millis(200)) {
+                received.push(payload[0]);
+            }
+            assert_eq!(received, (1..=100u8).collect::<Vec<_>>(), "first group {} held {:?}", group.group_id, received);
+        }
+
+        #[test]
+        fn test_end_group_ends_only_the_open_group_it_names() {
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let t0 = std::time::Instant::now();
+            let (first, _) = groups.write(object(1), t0).unwrap().unwrap();
+            let later = t0 + GROUP_DURATION;
+            let (second, _) = groups.write(object(2), later).unwrap().unwrap();
+            // A late end timer for the first group must not end the second.
+            groups.end_group(first);
+            let mut track = subgroups_of(&reader);
+            let mut g1 = next_group(&mut track);
+            let mut g2 = next_group(&mut track);
+            let short = Duration::from_millis(200);
+            assert_eq!(next_in_group(&mut g1, short), GroupEvent::Object(vec![1; 16]));
+            assert_eq!(next_in_group(&mut g1, short), GroupEvent::Ended);
+            assert_eq!(next_in_group(&mut g2, short), GroupEvent::Object(vec![2; 16]));
+            assert_eq!(next_in_group(&mut g2, short), GroupEvent::StillOpen);
+            groups.end_group(second);
+            assert_eq!(next_in_group(&mut g2, short), GroupEvent::Ended);
+        }
+
+        /// A stream-mode publisher on a local track (no relay), and the track's reader.
+        fn local_stream_publisher(session: Arc<SessionShared>) -> (*mut MoqPublisher, serve::TrackReader) {
+            let (writer, reader) = test_track();
+            let publisher = MoqPublisher {
+                inner: Arc::new(Mutex::new(PublisherInner {
+                    namespace: TrackNamespace::from_utf8_path("test/ns"),
+                    track_name: "primary".to_string(),
+                    mode: PublisherMode::Subgroups(StreamGroups::new(writer)),
+                    group_id_counter: std::sync::atomic::AtomicU64::new(0),
+                    datagram_session: None,
+                    namespace_status: NamespaceStatus::default(),
+                    session,
+                })),
+            };
+            (Box::into_raw(Box::new(publisher)), reader)
+        }
+
+        fn publish_one(publisher: *mut MoqPublisher, k: u8) -> MoqResultCode {
+            let data = [k; 16];
+            let result = unsafe { moq_publish_data(publisher, data.as_ptr(), data.len(), MoqDeliveryMode::MoqDeliveryStream) };
+            if !result.message.is_null() {
+                unsafe { moq_free_str(result.message) };
+            }
+            result.code
+        }
+
+        #[test]
+        fn test_an_idle_group_ends_at_its_time() {
+            let (publisher, reader) = local_stream_publisher(SessionShared::new());
+            assert_eq!(publish_one(publisher, 1), MoqResultCode::MoqOk);
+            let mut track = subgroups_of(&reader);
+            let mut group = next_group(&mut track);
+            assert_eq!(next_in_group(&mut group, Duration::from_secs(1)), GroupEvent::Object(vec![1; 16]));
+            // Ends by its timer (that it does not end before its time is
+            // test_stream_payloads_share_a_group_until_its_time_is_up)
+            assert_eq!(next_in_group(&mut group, Duration::from_secs(1)), GroupEvent::Ended, "an idle group stayed open");
+            unsafe { moq_publisher_destroy(publisher) };
+        }
+
+        #[test]
+        fn test_destroying_a_publisher_ends_its_open_group() {
+            let (publisher, reader) = local_stream_publisher(SessionShared::new());
+            // A group whose time is an hour away and that has no end timer:
+            // only the destroy can end it.
+            {
+                let inner = unsafe { &*publisher }.inner.clone();
+                let mut inner = inner.lock().unwrap();
+                let PublisherMode::Subgroups(groups) = &mut inner.mode else { unreachable!() };
+                groups.write(object(1), std::time::Instant::now() + Duration::from_secs(3600)).unwrap();
+            }
+            let mut track = subgroups_of(&reader);
+            let mut group = next_group(&mut track);
+            assert_eq!(next_in_group(&mut group, Duration::from_secs(1)), GroupEvent::Object(vec![1; 16]));
+            assert_eq!(next_in_group(&mut group, Duration::from_millis(100)), GroupEvent::StillOpen);
+            unsafe { moq_publisher_destroy(publisher) };
+            assert_eq!(next_in_group(&mut group, Duration::from_secs(1)), GroupEvent::Ended);
+        }
+
+        #[test]
+        fn test_the_open_group_ends_after_the_session_ends() {
+            let session = SessionShared::new();
+            let (publisher, reader) = local_stream_publisher(session.clone());
+            assert_eq!(publish_one(publisher, 1), MoqResultCode::MoqOk);
+            session.end();
+            assert_eq!(publish_one(publisher, 2), MoqResultCode::MoqErrorNotConnected);
+            let mut track = subgroups_of(&reader);
+            let mut group = next_group(&mut track);
+            assert_eq!(next_in_group(&mut group, Duration::from_secs(1)), GroupEvent::Object(vec![1; 16]));
+            assert_eq!(next_in_group(&mut group, Duration::from_secs(1)), GroupEvent::Ended);
+            unsafe { moq_publisher_destroy(publisher) };
+        }
+
+        #[test]
+        fn test_objects_of_a_group_are_delivered_in_order_and_whole() {
+            // Stream mode puts many payloads in one group. A group whose
+            // stream is reset still delivers the objects that arrived whole
+            // before the cut, in order, and drops the cut one.
+            let delivered = delivered_by_read_track(|mut subgroups| {
+                let mut first = subgroups.append(127).unwrap();
+                for k in 1..=3u8 {
+                    first.write(bytes::Bytes::from(vec![k; 10])).unwrap();
+                }
+                drop(first);
+
+                let mut cut = subgroups.append(127).unwrap();
+                for k in 4..=5u8 {
+                    cut.write(bytes::Bytes::from(vec![k; 10])).unwrap();
+                }
+                let mut object = cut.create(10, None).unwrap();
+                object.write(bytes::Bytes::from(vec![6u8; 4])).unwrap();
+                let _ = object.close(serve::ServeError::Cancel);
+                let _ = cut.close(serve::ServeError::Cancel);
+            });
+            let expected: Vec<Vec<u8>> = (1..=5u8).map(|k| vec![k; 10]).collect();
+            assert_eq!(delivered, expected);
         }
 
         #[test]

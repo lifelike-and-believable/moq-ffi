@@ -86,19 +86,39 @@ typedef enum {
  *
  * What a subscriber can rely on, in both modes: each payload is delivered
  * at most once and, when delivered, whole and byte-exact (a payload whose
- * stream was cut off is dropped, not delivered truncated). Not the order:
- * payloads may arrive in a different order than they were published. If
- * order matters, put a sequence number or timestamp in the payload.
+ * stream was cut off is dropped, not delivered truncated). Publish order
+ * only as described for stream mode below. If order matters across all
+ * payloads, put a sequence number or timestamp in the payload.
  *
- * MOQ_DELIVERY_STREAM: every moq_publish_data() call is a new MoQ group,
- *   sent on its own QUIC stream, at each hop. Each payload is retransmitted
- *   until it arrives, but QUIC orders bytes within a stream, not across
- *   streams, so two payloads published close together can arrive swapped
- *   (seen against Cloudflare at 50 Hz). A payload can still be lost: when a
- *   publisher, the relay or the subscriber falls too far behind, streams are
- *   dropped (moq-transport ends a reader that is 1024 streams behind, and the
- *   draft-18 build then subscribes again), and when the subscription is not
- *   active.
+ * MOQ_DELIVERY_STREAM (draft 18): successive payloads are the objects of a
+ *   MoQ group, and each group is sent on one QUIC stream at each hop. A group
+ *   starts with a payload, takes the payloads published in the next 20 ms,
+ *   and then ends, also when nothing more is published. Each payload is
+ *   retransmitted until it arrives.
+ *   - Order: payloads of one group arrive in publish order. Across groups
+ *     order is not guaranteed (separate streams), so two payloads published
+ *     either side of a group's end can arrive swapped.
+ *   - Loss holds data up: a lost packet holds up the rest of its group by
+ *     about one round trip, and the groups after it too, because the
+ *     subscriber hands groups on one after another.
+ *   - Bursts: a burst published back to back is one group, so it arrives
+ *     whole even as the first data of a subscription. With one group per
+ *     payload (v0.2.0) such a burst was cut to its newest 8 payloads: a relay
+ *     creates a track's reader when the track's first stream arrives, and
+ *     until it has picked that reader up moq-transport 0.17.1 keeps only the
+ *     newest 8 groups (MAX_UNCLAIMED_HISTORY), dropping the older ones without
+ *     any error at the publisher. Seen on moq-relay-ietf and on Cloudflare's
+ *     relay.
+ *   - A payload can still be lost: when more than 8 groups (160 ms or more of
+ *     publishing) reach a relay in one go before it has picked the track up,
+ *     for example after the network held them back; when a publisher, the
+ *     relay or the subscriber falls 1024 groups (about 20 s) behind
+ *     (moq-transport ends that reader, and the draft-18 build then subscribes
+ *     again); with the rest of its group when that group's stream is reset;
+ *     and when the subscription is not active.
+ *   Draft 07 and Draft 14 builds: every payload is a group of its own, on its
+ *   own stream; payloads are not ordered, and the burst behaviour above was
+ *   not measured.
  * MOQ_DELIVERY_DATAGRAM: one QUIC datagram per payload (at most 1127 bytes in
  *   the draft-18 build). Not retransmitted, not ordered, and handed on as
  *   "latest only" inside moq-transport (at the publisher, the relay and the
@@ -107,7 +127,7 @@ typedef enum {
  */
 typedef enum {
     MOQ_DELIVERY_DATAGRAM = 0,  // Unreliable, unordered, latest-only
-    MOQ_DELIVERY_STREAM = 1,    // Retransmitted, but not ordered across payloads
+    MOQ_DELIVERY_STREAM = 1,    // Retransmitted; ordered within a 20 ms group
 } MoqDeliveryMode;
 
 /* ───────────────────────────────────────────────
@@ -474,6 +494,9 @@ MOQ_API MoqPublisher* moq_create_publisher_ex(
 /**
  * Destroy a publisher
  * @param publisher Publisher handle
+ * @note Stream mode, draft 18: the open group ends at once; its payloads are
+ *       still delivered. After moq_disconnect() or the end of the session,
+ *       nothing more is sent; the open group ends 20 ms after it started.
  */
 MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
 
@@ -559,10 +582,15 @@ MOQ_API MoqResult moq_publish_data(
  *       objects published while the subscription was not active are not
  *       delivered later. What is not guaranteed:
  *       - When a subscription is the first to reach a publisher (the relay
- *         had no content of the track yet), the few objects the publisher
- *         still holds are delivered too, before the live ones: on
- *         a local moq-relay-ietf, 7 stream objects (140 ms at 50 Hz) or the
- *         one latest datagram, published just before the subscription.
+ *         had no content of the track yet), what the publisher still holds is
+ *         delivered too, before the live objects: in stream mode its newest
+ *         8 groups, on a local moq-relay-ietf about 190 ms of objects
+ *         published at 120 Hz or 240 ms at 50 Hz (Draft 07 and 14 builds:
+ *         8 objects); on a track that publishes rarely, its last 8 groups,
+ *         however old. In datagram mode, the one latest datagram. When the
+ *         relay already serves the track, a new subscription starts with the
+ *         object after the largest the relay has, also in the middle of a
+ *         group.
  *       - No object was delivered twice across unsubscribe/resubscribe or
  *         the library's own resubscribes in tests against moq-relay-ietf
  *         (stream and datagram), but the protocol does not promise it, and

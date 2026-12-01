@@ -314,9 +314,9 @@ fn first_bytes(payloads: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// What delivery guarantees, and what these tests may assert: each object
-/// at most once, and whole. Not order: in stream mode every publish is its
-/// own group on its own QUIC stream, and independent streams can arrive in
-/// either order; datagrams have no order either.
+/// at most once, and whole. Not order across all objects: stream mode orders
+/// the objects of one 20 ms group (one QUIC stream), but separate groups'
+/// streams can arrive in either order; datagrams have no order either.
 ///
 /// Checks that `received` holds exactly the objects of `expected`, each once
 /// and byte-exact, in any order, and returns how many of them arrived after
