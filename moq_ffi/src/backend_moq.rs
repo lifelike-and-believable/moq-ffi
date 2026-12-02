@@ -1233,8 +1233,7 @@ unsafe fn moq_connect_impl(
     
     let attempt_work = async move {
         log::debug!("🔍 [CONNECT] Inside runtime.block_on, wrapping with timeout");
-        // Wrap the entire connection process in a timeout
-        match timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), async {
+        connect_within(Duration::from_secs(CONNECT_TIMEOUT_SECS), async {
             log::debug!("🔍 [CONNECT] Inside timeout wrapper, creating endpoint");
             // Create quinn endpoint for WebTransport over QUIC
             // Try IPv6 first, fall back to IPv4 if IPv6 is unavailable
@@ -1426,16 +1425,7 @@ unsafe fn moq_connect_impl(
             invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateConnected);
             Ok::<(), String>(())
         })
-        }).await {
-            Ok(result) => {
-                log::debug!("🔍 [CONNECT] Timeout wrapper completed with result");
-                result
-            }
-            Err(_) => {
-                log::warn!("🔍 [CONNECT] Connection timed out after {} seconds", CONNECT_TIMEOUT_SECS);
-                Err(format!("Connection timeout after {} seconds", CONNECT_TIMEOUT_SECS))
-            }
-        }
+        }).await
     };
     // moq_disconnect or moq_client_destroy on another thread ends the attempt
     // at once; whatever it had opened is dropped with it.
@@ -1443,7 +1433,9 @@ unsafe fn moq_connect_impl(
         tokio::select! {
             biased;
             result = attempt_work => result,
-            _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CONNECT_CANCELLED.to_string()),
+            _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                Err((MoqResultCode::MoqErrorConnectionFailed, CONNECT_CANCELLED.to_string()))
+            }
         }
     });
 
@@ -1454,7 +1446,7 @@ unsafe fn moq_connect_impl(
             log::info!("Connected to {} successfully", url_for_log);
             make_ok_result()
         }
-        Err(e) => {
+        Err((code, e)) => {
             // The transport's or relay's text may echo parts of the URL
             let e = failure_secrets.redact(&e);
             log::error!("Connection failed: {}", e);
@@ -1499,10 +1491,29 @@ unsafe fn moq_connect_impl(
                 });
             }
             
-            make_error_result(
-                MoqResultCode::MoqErrorConnectionFailed,
-                &e,
-            )
+            make_error_result(code, &e)
+        }
+    }
+}
+
+/// Runs a connect attempt for at most `limit`. Errors carry the code
+/// moq_connect returns: MOQ_ERROR_TIMEOUT when the limit passed,
+/// MOQ_ERROR_CONNECTION_FAILED for any other failure.
+async fn connect_within(
+    limit: Duration,
+    attempt: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), (MoqResultCode, String)> {
+    match timeout(limit, attempt).await {
+        Ok(result) => {
+            log::debug!("🔍 [CONNECT] Timeout wrapper completed with result");
+            result.map_err(|e| (MoqResultCode::MoqErrorConnectionFailed, e))
+        }
+        Err(_) => {
+            log::warn!("🔍 [CONNECT] Connection timed out after {} seconds", limit.as_secs());
+            Err((
+                MoqResultCode::MoqErrorTimeout,
+                format!("Connection timeout after {} seconds", limit.as_secs()),
+            ))
         }
     }
 }
@@ -2761,33 +2772,41 @@ unsafe fn moq_subscribe_announces_impl(
 
     // Spawn task to listen for announces
     let announce_task = RUNTIME.spawn(async move {
-        let mut subscriber = subscriber;
-        
         log::info!("Starting announce listener task");
-        
-        // Listen for announced namespaces
+
         // Note: Most relays don't forward announces to subscribers yet,
-        // so this loop may never receive any announcements.
-        loop {
-            #[cfg(not(feature = "with_moq_draft18"))]
-            let next = subscriber.announced().await;
-            // Draft 18: inbound PUBLISH_NAMESPACE (renamed from ANNOUNCE)
-            #[cfg(feature = "with_moq_draft18")]
-            let next = subscriber.published_namespace().await;
-            let Some(mut announced) = next else { break };
-            #[cfg(not(feature = "with_moq_draft18"))]
-            let namespace = announced.namespace.to_utf8_path();
-            #[cfg(feature = "with_moq_draft18")]
-            let namespace = announced.info.namespace.to_utf8_path();
-            log::info!("Received namespace announcement: {}", namespace);
+        // so this may never receive any announcements.
+        #[cfg(not(feature = "with_moq_draft18"))]
+        let announces = futures::stream::unfold(subscriber, |mut subscriber| async move {
+            subscriber.announced().await.map(|announced| (announced, subscriber))
+        });
+        // Draft 18: inbound PUBLISH_NAMESPACE (renamed from ANNOUNCE)
+        #[cfg(feature = "with_moq_draft18")]
+        let announces = futures::stream::unfold(subscriber, |mut subscriber| async move {
+            subscriber.published_namespace().await.map(|announced| (announced, subscriber))
+        });
 
-            deliver_announce(&client_inner, &callback_gate, session_generation, &namespace);
+        listen_for_announces(
+            announces,
+            |announced| {
+                #[cfg(not(feature = "with_moq_draft18"))]
+                let namespace = announced.namespace.to_utf8_path();
+                #[cfg(feature = "with_moq_draft18")]
+                let namespace = announced.info.namespace.to_utf8_path();
+                log::info!("Received namespace announcement: {}", namespace);
 
-            // Accept the announcement (required by protocol)
-            if let Err(e) = announced.ok() {
-                log::warn!("Failed to accept announcement for {}: {}", namespace, e);
-            }
-        }
+                deliver_announce(&client_inner, &callback_gate, session_generation, &namespace);
+
+                // Accept the announcement (required by protocol)
+                if let Err(e) = announced.ok() {
+                    log::warn!("Failed to accept announcement for {}: {}", namespace, e);
+                }
+            },
+            |announced| async move {
+                let _ = announced.closed().await;
+            },
+        )
+        .await;
 
         log::info!("Announce listener task ended");
     });
@@ -2796,6 +2815,35 @@ unsafe fn moq_subscribe_announces_impl(
     log::info!("Announce callback registered and listener started");
 
     make_ok_result()
+}
+
+/// Accepts each announcement `announces` yields and holds it until `ended`
+/// (its closed()) completes: moq-transport ends an accepted announcement
+/// towards the relay when its handle is dropped (ANNOUNCE_CANCEL,
+/// PUBLISH_NAMESPACE_CANCEL, or in draft 18 a cancelled request stream).
+/// Stopping the listener (unregister, disconnect, destroy, session end)
+/// drops the handles it holds.
+async fn listen_for_announces<A, E>(
+    announces: impl futures::Stream<Item = A>,
+    mut accept: impl FnMut(&mut A),
+    ended: impl Fn(A) -> E,
+) where
+    E: std::future::Future<Output = ()>,
+{
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut announces = std::pin::pin!(announces);
+    let mut held = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            next = announces.next() => {
+                let Some(mut announced) = next else { return };
+                accept(&mut announced);
+                held.push(ended(announced));
+            }
+            Some(()) = held.next() => {}
+        }
+    }
 }
 
 /* ───────────────────────────────────────────────
@@ -5047,6 +5095,20 @@ mod tests {
         }
 
         #[test]
+        fn test_connect_timeout_is_reported_as_timeout() {
+            // A shorter limit than CONNECT_TIMEOUT_SECS, so the test need not wait 30 s.
+            let result = RUNTIME.block_on(connect_within(Duration::from_millis(20), std::future::pending()));
+            assert_eq!(
+                result,
+                Err((MoqResultCode::MoqErrorTimeout, "Connection timeout after 0 seconds".to_string()))
+            );
+
+            // Any other failure stays CONNECTION_FAILED.
+            let result = RUNTIME.block_on(connect_within(Duration::from_secs(5), async { Err("refused".to_string()) }));
+            assert_eq!(result, Err((MoqResultCode::MoqErrorConnectionFailed, "refused".to_string())));
+        }
+
+        #[test]
         fn test_connect_fails_with_invalid_url_before_timeout() {
             // This should fail quickly due to URL validation, not timeout
             let client = moq_client_create();
@@ -5093,10 +5155,7 @@ mod tests {
             };
             let duration = start.elapsed();
             
-            // Should return an error (could be ConnectionFailed or Internal if panic caught)
-            assert!(result.code == MoqResultCode::MoqErrorConnectionFailed 
-                    || result.code == MoqResultCode::MoqErrorInternal,
-                "Expected connection to fail, got: {:?}", result.code);
+            assert_eq!(result.code, MoqResultCode::MoqErrorTimeout);
             
             // Verify it timed out within a reasonable window (timeout + 5 seconds for overhead)
             assert!(duration.as_secs() >= CONNECT_TIMEOUT_SECS - 1, 
@@ -5978,6 +6037,114 @@ mod tests {
             unsafe { moq_subscriber_destroy(subscriber); }
             deliver_catalog(&reader_view, CATALOG_JSON, &namespace, "catalog");
             assert_eq!(counter.load(Ordering::SeqCst), 1, "catalog callback ran after destroy");
+        }
+    }
+
+    /* ───────────────────────────────────────────────
+     * Announce Listener Tests
+     * ─────────────────────────────────────────────── */
+
+    mod announce_listener {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Stands in for an inbound announcement (Announced, or PublishedNamespace
+        /// in draft 18): once accepted, dropping it ends the namespace towards the
+        /// relay (moq-transport 0.17.1 src/session/published_namespace.rs:183-193,
+        /// 0.11.0 src/session/announced.rs:89-107).
+        struct FakeAnnounce {
+            dropped: Arc<AtomicBool>,
+            ended: tokio::sync::oneshot::Receiver<()>,
+        }
+
+        impl Drop for FakeAnnounce {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// The announcement's flag, set when it is dropped, and the sender the publisher ends it with.
+        fn announce() -> (FakeAnnounce, Arc<AtomicBool>, tokio::sync::oneshot::Sender<()>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let (end, ended) = tokio::sync::oneshot::channel();
+            (FakeAnnounce { dropped: dropped.clone(), ended }, dropped, end)
+        }
+
+        /// Runs a listener fed by the returned sender, recording how many it accepted.
+        fn listener() -> (futures::channel::mpsc::UnboundedSender<FakeAnnounce>, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let (announces, received) = futures::channel::mpsc::unbounded();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = accepted.clone();
+            let task = RUNTIME.spawn(listen_for_announces(
+                received,
+                move |_: &mut FakeAnnounce| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                },
+                |announced: FakeAnnounce| async move {
+                    let mut announced = announced;
+                    let _ = (&mut announced.ended).await;
+                },
+            ));
+            (announces, accepted, task)
+        }
+
+        fn wait_for(flag: &AtomicBool) -> bool {
+            for _ in 0..100 {
+                if flag.load(Ordering::SeqCst) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+
+        #[test]
+        fn test_accepted_announcement_is_kept_until_the_publisher_ends_it() {
+            let (announces, accepted, task) = listener();
+            let (first, first_dropped, end_first) = announce();
+            let (second, second_dropped, _end_second) = announce();
+            announces.unbounded_send(first).unwrap();
+            announces.unbounded_send(second).unwrap();
+            for _ in 0..100 {
+                if accepted.load(Ordering::SeqCst) == 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!first_dropped.load(Ordering::SeqCst), "accepted announcement dropped (cancelled) while its publisher still announces it");
+
+            end_first.send(()).unwrap();
+            assert!(wait_for(&first_dropped), "announcement still held after its publisher ended it");
+            assert!(!second_dropped.load(Ordering::SeqCst), "the other announcement was released with it");
+            task.abort();
+        }
+
+        #[test]
+        fn test_stopping_the_listener_releases_its_announcements() {
+            // moq_subscribe_announces(NULL), moq_disconnect, moq_client_destroy and the
+            // session's end abort the listener.
+            let (announces, _accepted, task) = listener();
+            let (held, held_dropped, _end) = announce();
+            announces.unbounded_send(held).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            task.abort();
+            assert!(wait_for(&held_dropped), "announcement still held after the listener was stopped");
+
+            // The subscriber's announcements end (its session is gone): the listener returns.
+            let (announces, _accepted, task) = listener();
+            let (held, held_dropped, _end) = announce();
+            announces.unbounded_send(held).unwrap();
+            drop(announces);
+            assert!(wait_for(&held_dropped), "announcement still held after the announcements ended");
+            for _ in 0..100 {
+                if task.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(task.is_finished(), "listener still running after its announcements ended");
         }
     }
 
