@@ -1233,8 +1233,7 @@ unsafe fn moq_connect_impl(
     
     let attempt_work = async move {
         log::debug!("🔍 [CONNECT] Inside runtime.block_on, wrapping with timeout");
-        // Wrap the entire connection process in a timeout
-        match timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), async {
+        connect_within(Duration::from_secs(CONNECT_TIMEOUT_SECS), async {
             log::debug!("🔍 [CONNECT] Inside timeout wrapper, creating endpoint");
             // Create quinn endpoint for WebTransport over QUIC
             // Try IPv6 first, fall back to IPv4 if IPv6 is unavailable
@@ -1426,16 +1425,7 @@ unsafe fn moq_connect_impl(
             invoke_connection_callback(callback, callback_user_data, MoqConnectionState::MoqStateConnected);
             Ok::<(), String>(())
         })
-        }).await {
-            Ok(result) => {
-                log::debug!("🔍 [CONNECT] Timeout wrapper completed with result");
-                result
-            }
-            Err(_) => {
-                log::warn!("🔍 [CONNECT] Connection timed out after {} seconds", CONNECT_TIMEOUT_SECS);
-                Err(format!("Connection timeout after {} seconds", CONNECT_TIMEOUT_SECS))
-            }
-        }
+        }).await
     };
     // moq_disconnect or moq_client_destroy on another thread ends the attempt
     // at once; whatever it had opened is dropped with it.
@@ -1443,7 +1433,9 @@ unsafe fn moq_connect_impl(
         tokio::select! {
             biased;
             result = attempt_work => result,
-            _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CONNECT_CANCELLED.to_string()),
+            _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                Err((MoqResultCode::MoqErrorConnectionFailed, CONNECT_CANCELLED.to_string()))
+            }
         }
     });
 
@@ -1454,7 +1446,7 @@ unsafe fn moq_connect_impl(
             log::info!("Connected to {} successfully", url_for_log);
             make_ok_result()
         }
-        Err(e) => {
+        Err((code, e)) => {
             // The transport's or relay's text may echo parts of the URL
             let e = failure_secrets.redact(&e);
             log::error!("Connection failed: {}", e);
@@ -1499,10 +1491,29 @@ unsafe fn moq_connect_impl(
                 });
             }
             
-            make_error_result(
-                MoqResultCode::MoqErrorConnectionFailed,
-                &e,
-            )
+            make_error_result(code, &e)
+        }
+    }
+}
+
+/// Runs a connect attempt for at most `limit`. Errors carry the code
+/// moq_connect returns: MOQ_ERROR_TIMEOUT when the limit passed,
+/// MOQ_ERROR_CONNECTION_FAILED for any other failure.
+async fn connect_within(
+    limit: Duration,
+    attempt: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), (MoqResultCode, String)> {
+    match timeout(limit, attempt).await {
+        Ok(result) => {
+            log::debug!("🔍 [CONNECT] Timeout wrapper completed with result");
+            result.map_err(|e| (MoqResultCode::MoqErrorConnectionFailed, e))
+        }
+        Err(_) => {
+            log::warn!("🔍 [CONNECT] Connection timed out after {} seconds", limit.as_secs());
+            Err((
+                MoqResultCode::MoqErrorTimeout,
+                format!("Connection timeout after {} seconds", limit.as_secs()),
+            ))
         }
     }
 }
@@ -5084,6 +5095,20 @@ mod tests {
         }
 
         #[test]
+        fn test_connect_timeout_is_reported_as_timeout() {
+            // A shorter limit than CONNECT_TIMEOUT_SECS, so the test need not wait 30 s.
+            let result = RUNTIME.block_on(connect_within(Duration::from_millis(20), std::future::pending()));
+            assert_eq!(
+                result,
+                Err((MoqResultCode::MoqErrorTimeout, "Connection timeout after 0 seconds".to_string()))
+            );
+
+            // Any other failure stays CONNECTION_FAILED.
+            let result = RUNTIME.block_on(connect_within(Duration::from_secs(5), async { Err("refused".to_string()) }));
+            assert_eq!(result, Err((MoqResultCode::MoqErrorConnectionFailed, "refused".to_string())));
+        }
+
+        #[test]
         fn test_connect_fails_with_invalid_url_before_timeout() {
             // This should fail quickly due to URL validation, not timeout
             let client = moq_client_create();
@@ -5130,10 +5155,7 @@ mod tests {
             };
             let duration = start.elapsed();
             
-            // Should return an error (could be ConnectionFailed or Internal if panic caught)
-            assert!(result.code == MoqResultCode::MoqErrorConnectionFailed 
-                    || result.code == MoqResultCode::MoqErrorInternal,
-                "Expected connection to fail, got: {:?}", result.code);
+            assert_eq!(result.code, MoqResultCode::MoqErrorTimeout);
             
             // Verify it timed out within a reasonable window (timeout + 5 seconds for overhead)
             assert!(duration.as_secs() >= CONNECT_TIMEOUT_SECS - 1, 

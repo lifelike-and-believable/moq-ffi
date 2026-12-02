@@ -359,6 +359,11 @@ MOQ_API void moq_client_destroy(MoqClient* client);
  *       MOQ_STATE_DISCONNECTED was the last one), and nothing of the attempt
  *       remains. After moq_disconnect() the client can connect again
  *       immediately, even before the cancelled call has returned.
+ * @note An attempt that has not established the session after 30 seconds
+ *       returns MOQ_ERROR_TIMEOUT "Connection timeout after 30 seconds" (the
+ *       callback receives MOQ_STATE_FAILED). Any other failure to connect
+ *       (connection refused, network, TLS or MoQ setup error) returns
+ *       MOQ_ERROR_CONNECTION_FAILED.
  * @note An invalid URL is rejected before the callback is stored or invoked.
  * @note The build's draft must match the relay's; moq_version() names it.
  * @note connection_callback: CONNECTING, then CONNECTED or FAILED, run on the
