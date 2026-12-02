@@ -95,29 +95,25 @@ passes and its summary says the live tests were skipped.
 **File**: `local_relay_integration.rs`
 
 Tests the library against a locally-built moq-relay-ietf server from the External/moq-rs submodule:
-- **Relay**: Built from `External/moq-rs/moq-relay-ietf`
-- **Protocol**: IETF Draft 07 (matching the submodule)
+- **Relay**: Built from `External/moq-rs/moq-relay-ietf` (moq-rs `main` at `f9d1880`, the same source as the crates.io `moq-transport = "=0.17.1"` the library uses)
+- **Protocol**: IETF Draft 18
 - **URL**: `https://localhost:4443`
+- **Relay flags**: `--bind 127.0.0.1:4443 --tls-cert <leaf.pem> --tls-key <leaf-key.pem> --coordinator-file <path>` (no `--tls-disable-verify`)
 
 **Test Cases**:
 1. `test_local_relay_startup` - Validates relay can be built and started
-2. `test_connect_to_local_relay` - Tests connection attempt to local relay
-3. `test_local_relay_connection_lifecycle` - Tests connect/disconnect flow
-4. `test_local_relay_multiple_clients` - Tests multiple concurrent clients
+2. `test_connect_to_local_relay` - Connects and expects the CONNECTED state
+3. `test_local_relay_connection_lifecycle` - Connect, disconnect, reconnect, disconnect
+4. `test_local_relay_multiple_clients` - Three concurrent clients stay connected
 
 **Requirements**:
 - **Git submodule initialized**: Run `git submodule update --init --recursive`
 - **Rust toolchain**: To build moq-relay-ietf from submodule
 - **OpenSSL**: For generating test certificates (`openssl` command)
-- **Port 4443 available**: Tests bind to localhost:4443
+- **UDP port 4443 available**: Tests bind to localhost:4443
 
 **Certificate Handling**:
-The tests generate self-signed certificates for the local relay. However, the moq-ffi client validates TLS certificates by default, which means connections may fail during certificate validation. This is expected and demonstrates:
-- The relay starts successfully
-- The client can attempt connection
-- Proper TLS handshake initiation
-
-To use the local relay with full connectivity in production scenarios, use properly signed certificates or configure certificate validation appropriately.
+The tests create a test CA and a localhost certificate (SAN `localhost`, `127.0.0.1`, `::1`) signed by it in `moq_ffi/target/test-certs/`, start the relay with the certificate, and set `SSL_CERT_FILE` to the CA so the client trusts it. The library loads native roots with rustls-native-certs, which honours `SSL_CERT_FILE`. The client verifies the certificate chain as it does against any relay; there is no option to skip verification. The tests run one at a time because they share the port and the variable.
 
 **Running Local Relay Tests**:
 ```bash
@@ -127,7 +123,7 @@ git submodule update --init --recursive
 
 # Run local relay integration tests
 cd moq_ffi
-cargo test --features with_moq_draft07 --test local_relay_integration -- --ignored --nocapture
+cargo test --locked --features with_moq_draft18 --test local_relay_integration -- --ignored --nocapture
 ```
 
 ### Cloudflare Relay Integration Tests

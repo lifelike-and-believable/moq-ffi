@@ -115,7 +115,7 @@ rustls-native-certs = { version = "0.8", optional = true }
 log = "0.4"
 
 # [patch."https://github.com/cloudflare/moq-rs.git"]
-# Override the Draft-07 dependency with our local fork so we can apply hotfixes
+# Override the Draft-07 dependency with a local checkout (External/moq-rs is now draft-18, so use a separate draft-07 checkout) so we can apply hotfixes
 # moq-transport = { path = "../External/moq-rs/moq-transport" }
 
 # ───────────────────────────────────────────────
