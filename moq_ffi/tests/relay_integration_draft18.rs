@@ -226,6 +226,7 @@ unsafe extern "C" fn on_data(user_data: *mut c_void, data: *const u8, len: usize
 /// A subscriber with its sink; destroyed before the sink on drop.
 struct Subscription {
     ptr: *mut MoqSubscriber,
+    relay: Relay,
     sink: Box<Sink>,
 }
 
@@ -238,15 +239,28 @@ impl Subscription {
             moq_subscribe(client.ptr, ns.as_ptr(), tr.as_ptr(), Some(on_data), &*sink as *const Sink as *mut c_void)
         };
         assert!(!ptr.is_null(), "moq_subscribe failed for {}/{}", namespace, track);
-        Subscription { ptr, sink }
+        Subscription { ptr, relay: client.relay.clone(), sink }
     }
 
-    /// Waits until the relay has accepted the subscription.
+    /// Waits until the relay has accepted the subscription, and prints each
+    /// answer it gave until then. After `within` the result is false, but it
+    /// keeps watching for LATE to print how late the acceptance was.
     fn wait_active(&self, within: Duration) -> bool {
+        const LATE: Duration = Duration::from_secs(20);
         let start = Instant::now();
-        while start.elapsed() < within {
+        let mut last_reason = String::new();
+        while start.elapsed() < within + LATE {
             if unsafe { moq_is_subscribed(self.ptr) } {
-                return true;
+                let in_time = start.elapsed() < within;
+                if !in_time {
+                    println!("  accepted only after {:.2?}", start.elapsed());
+                }
+                return in_time;
+            }
+            let reason = last_error(&self.relay);
+            if reason != last_reason {
+                println!("  +{:.2?}: {}", start.elapsed(), reason);
+                last_reason = reason;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
