@@ -67,6 +67,10 @@ const CONNECT_CANCELLED: &str = "Connect cancelled by moq_disconnect";
 // These timeouts prevent operations from hanging indefinitely
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 
+/// How often a silent session pings the relay. A relay may ask for a shorter
+/// idle timeout than ours; moq-rs relays use 10 s.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(4);
+
 // Global tokio runtime for async operations
 // This runtime handles:
 // - Async WebTransport/QUIC operations
@@ -498,6 +502,37 @@ fn session_end_reason(run_error: Option<&str>, close: Option<&str>) -> String {
     }
 }
 
+/// The least and most a session may hold in QUIC's send buffer, and how often
+/// the limit follows the connection's congestion window.
+#[cfg(feature = "with_moq_draft18")]
+const SEND_WINDOW_RANGE: (u64, u64) = (128 * 1024, 10 * 1024 * 1024);
+#[cfg(feature = "with_moq_draft18")]
+const SEND_WINDOW_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Keeps QUIC's send buffer a quarter above what the network currently takes
+/// per round trip: enough to keep the connection busy, and little that waits.
+/// Quinn's fixed default, 10 MB, is 13 s of a 6 Mbit/s stream: data in it can
+/// no longer be dropped, delays every track of the session, and hides from
+/// moq_publish_data that the network has fallen behind.
+#[cfg(feature = "with_moq_draft18")]
+async fn follow_congestion_window(transport: &web_transport_quinn::Session) -> std::convert::Infallible {
+    let connection: &quinn::Connection = transport;
+    let mut current = None;
+    loop {
+        let wanted = send_window(connection.stats().path.cwnd);
+        if current != Some(wanted) {
+            connection.set_send_window(wanted);
+            current = Some(wanted);
+        }
+        tokio::time::sleep(SEND_WINDOW_INTERVAL).await;
+    }
+}
+
+#[cfg(feature = "with_moq_draft18")]
+fn send_window(congestion_window: u64) -> u64 {
+    congestion_window.saturating_add(congestion_window / 4).clamp(SEND_WINDOW_RANGE.0, SEND_WINDOW_RANGE.1)
+}
+
 /// Runs the MoQ session and reports its end to the client.
 async fn run_session(
     session: Session,
@@ -507,7 +542,13 @@ async fn run_session(
     generation: u64,
     secrets: UrlSecrets,
 ) {
+    #[cfg(not(feature = "with_moq_draft18"))]
     let result = session.run().await;
+    #[cfg(feature = "with_moq_draft18")]
+    let result = tokio::select! {
+        result = session.run() => result,
+        never = follow_congestion_window(&transport) => match never {},
+    };
 
     // How the connection was closed, if it was: the session's own error can
     // arrive first and name only a stream that ended.
@@ -568,6 +609,35 @@ struct StreamGroups {
     open: Option<OpenGroup>,
     // Groups opened so far; numbers the open group for its end timer
     opened: u64,
+    // Payloads the session has not finished sending yet, oldest first
+    unsent: std::collections::VecDeque<UnsentPayload>,
+    // Whether anyone has ever read the track (see UNCLAIMED_GROUPS)
+    claimed: bool,
+}
+
+/// How long a stream-mode payload may wait to be sent before the publisher
+/// refuses new ones (draft 18). Without a limit a network slower than the
+/// publisher only shows as delay: moq-transport 0.17.1 queues 1,024 groups per
+/// subscription, which on a 30 fps video track is over 30 s, and every track
+/// of the session shares that delay.
+#[cfg(feature = "with_moq_draft18")]
+const MAX_SEND_DELAY: Duration = Duration::from_millis(500);
+
+/// Groups moq-transport 0.17.1 keeps for the first subscriber until there is
+/// one (MAX_UNCLAIMED_HISTORY in serve/subgroup.rs). They are not waiting for
+/// the network, however old they are. Once a track has been read, nothing is
+/// kept while nobody reads it.
+#[cfg(feature = "with_moq_draft18")]
+const UNCLAIMED_GROUPS: u64 = 8;
+
+/// A second handle on a published payload. moq-transport drops its own once
+/// the payload has been written to QUIC (or nobody will read it), so the
+/// payload is unsent for as long as this handle is not the only one.
+#[cfg(feature = "with_moq_draft18")]
+struct UnsentPayload {
+    payload: bytes::Bytes,
+    group: u64,
+    published_at: std::time::Instant,
 }
 
 #[cfg(feature = "with_moq_draft18")]
@@ -580,15 +650,28 @@ struct OpenGroup {
 #[cfg(feature = "with_moq_draft18")]
 impl StreamGroups {
     fn new(subgroups: serve::SubgroupsWriter) -> Self {
-        StreamGroups { subgroups, open: None, opened: 0 }
+        StreamGroups { subgroups, open: None, opened: 0, unsent: Default::default(), claimed: false }
+    }
+
+    /// Whether the session is so far behind that a payload has waited
+    /// MAX_SEND_DELAY to be sent.
+    fn is_backlogged(&mut self, now: std::time::Instant) -> bool {
+        self.end_expired_group(now); // an open group keeps its payloads
+        while self.unsent.front().is_some_and(|oldest| oldest.payload.is_unique()) {
+            let done = self.unsent.pop_front().expect("the queue has a front");
+            // Let go while it was still among those kept: a reader took it
+            self.claimed |= self.opened - done.group < UNCLAIMED_GROUPS;
+        }
+        self.unsent.front().is_some_and(|oldest| {
+            (self.claimed || self.opened - oldest.group >= UNCLAIMED_GROUPS)
+                && now.duration_since(oldest.published_at) >= MAX_SEND_DELAY
+        })
     }
 
     /// Writes `payload` as the next object. When it opened a group, returns
     /// that group's number and end time, for end_group.
     fn write(&mut self, payload: bytes::Bytes, now: std::time::Instant) -> Result<Option<(u64, std::time::Instant)>, serve::ServeError> {
-        if self.open.as_ref().is_some_and(|group| now >= group.ends_at) {
-            self.open = None; // ends the group: its stream is finished
-        }
+        self.end_expired_group(now);
         let mut opened = None;
         if self.open.is_none() {
             let writer = self.subgroups.append(127)?;
@@ -598,11 +681,21 @@ impl StreamGroups {
             opened = Some((self.opened, ends_at));
         }
         let group = self.open.as_mut().expect("a group is open");
+        // An empty payload has no storage to share, so it cannot be followed
+        let unsent = (!payload.is_empty())
+            .then(|| UnsentPayload { payload: payload.clone(), group: group.number, published_at: now });
         if let Err(e) = group.writer.write(payload) {
             self.open = None;
             return Err(e);
         }
+        self.unsent.extend(unsent);
         Ok(opened)
+    }
+
+    fn end_expired_group(&mut self, now: std::time::Instant) {
+        if self.open.as_ref().is_some_and(|group| now >= group.ends_at) {
+            self.open = None; // ends the group: its stream is finished
+        }
     }
 
     /// Ends group `number` if it is still the open one.
@@ -693,6 +786,7 @@ pub enum MoqResultCode {
     MoqErrorInternal = 5,
     MoqErrorUnsupported = 6,
     MoqErrorBufferTooSmall = 7,
+    MoqErrorBacklogged = 8,
 }
 
 #[repr(C)]
@@ -1308,6 +1402,10 @@ unsafe fn moq_connect_impl(
         transport_config.max_concurrent_uni_streams(100u32.into());
         transport_config.datagram_receive_buffer_size(Some(1024 * 1024)); // 1MB buffer
         transport_config.datagram_send_buffer_size(1024 * 1024); // 1MB send buffer
+        // A session can have nothing to send (a publisher nobody subscribes to
+        // yet), and QUIC ends a connection that is silent for its idle timeout,
+        // 30 s here. Not every relay keeps it alive from its side.
+        transport_config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
         client_config.transport_config(std::sync::Arc::new(transport_config));
         
         endpoint.set_default_client_config(client_config.clone());
@@ -2102,6 +2200,18 @@ unsafe fn moq_publish_data_impl(
     if let Some(reason) = namespace_problem(&inner.namespace_status) {
         set_last_error(reason.clone());
         return make_error_result(MoqResultCode::MoqErrorConnectionFailed, &reason);
+    }
+
+    #[cfg(feature = "with_moq_draft18")]
+    if let PublisherMode::Subgroups(groups) = &mut inner.mode {
+        if groups.is_backlogged(std::time::Instant::now()) {
+            let message = format!(
+                "The connection cannot keep up: payloads published more than {} ms ago are still waiting to be sent",
+                MAX_SEND_DELAY.as_millis()
+            );
+            set_last_error(message.clone());
+            return make_error_result(MoqResultCode::MoqErrorBacklogged, &message);
+        }
     }
 
     #[cfg(feature = "with_moq_draft18")]
@@ -4599,6 +4709,7 @@ mod tests {
             let _ = MoqResultCode::MoqErrorInternal;
             let _ = MoqResultCode::MoqErrorUnsupported;
             let _ = MoqResultCode::MoqErrorBufferTooSmall;
+            let _ = MoqResultCode::MoqErrorBacklogged;
         }
 
         #[test]
@@ -4893,6 +5004,7 @@ mod tests {
             assert_eq!(MoqResultCode::MoqErrorInternal as i32, 5);
             assert_eq!(MoqResultCode::MoqErrorUnsupported as i32, 6);
             assert_eq!(MoqResultCode::MoqErrorBufferTooSmall as i32, 7);
+            assert_eq!(MoqResultCode::MoqErrorBacklogged as i32, 8);
         }
 
         #[test]
@@ -6619,6 +6731,124 @@ mod tests {
             assert_eq!(next_in_group(&mut g2, short), GroupEvent::StillOpen);
             groups.end_group(second);
             assert_eq!(next_in_group(&mut g2, short), GroupEvent::Ended);
+        }
+
+        #[test]
+        fn test_a_publisher_behind_the_network_refuses_payloads_until_it_has_caught_up() {
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let mut track = subgroups_of(&reader);
+            let t0 = std::time::Instant::now();
+            // The reader takes every group and lets none of them go, as a
+            // session does whose writes the network does not take.
+            groups.write(object(0), t0).unwrap();
+            let mut held = vec![next_group(&mut track)];
+            let mut now = t0;
+            let mut accepted = 1;
+            while now < t0 + MAX_SEND_DELAY {
+                now += Duration::from_millis(33);
+                if groups.is_backlogged(now) {
+                    break;
+                }
+                groups.write(object(1), now).unwrap();
+                held.push(next_group(&mut track));
+                accepted += 1;
+            }
+            assert!(now - t0 >= MAX_SEND_DELAY, "refused after {:?}", now - t0);
+            assert!(groups.is_backlogged(now), "{} payloads unsent for {:?} and still accepting", accepted, now - t0);
+
+            // The network takes them: the publisher accepts again.
+            groups.open = None;
+            held.clear();
+            assert!(!groups.is_backlogged(now), "still refusing after everything was sent");
+        }
+
+        #[test]
+        fn test_a_track_nobody_reads_never_refuses_a_payload() {
+            // moq-transport keeps the newest 8 groups for a first subscriber;
+            // those are not waiting for the network.
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let mut now = std::time::Instant::now();
+            for k in 0..200u8 {
+                assert!(!groups.is_backlogged(now), "refused payload {} with no subscriber", k);
+                groups.write(object(k), now).unwrap();
+                now += Duration::from_millis(33);
+            }
+            // A slow track: the kept groups are old, and still not a backlog.
+            for k in 0..20u8 {
+                now += Duration::from_secs(5);
+                assert!(!groups.is_backlogged(now), "refused slow payload {}", k);
+                groups.write(object(k), now).unwrap();
+            }
+            drop(reader);
+        }
+
+        #[test]
+        fn test_a_track_whose_reader_left_never_refuses_a_payload() {
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let mut now = std::time::Instant::now();
+            let mut track = subgroups_of(&reader);
+            for k in 0..50u8 {
+                assert!(!groups.is_backlogged(now), "refused payload {} with a reader that keeps up", k);
+                groups.write(object(k), now).unwrap();
+                drop(next_group(&mut track));
+                now += Duration::from_millis(33);
+            }
+            assert!(groups.claimed);
+            drop(track);
+            for k in 0..200u8 {
+                assert!(!groups.is_backlogged(now), "refused payload {} after the reader left", k);
+                groups.write(object(k), now).unwrap();
+                now += Duration::from_secs(1);
+            }
+            drop(reader);
+        }
+
+        #[test]
+        fn test_a_read_track_refuses_after_one_group_that_does_not_get_sent() {
+            let (writer, reader) = test_track();
+            let mut groups = StreamGroups::new(writer);
+            let mut track = subgroups_of(&reader);
+            let t0 = std::time::Instant::now();
+            groups.write(object(1), t0).unwrap();
+            drop(next_group(&mut track));
+            let t1 = t0 + GROUP_DURATION;
+            groups.write(object(2), t1).unwrap();
+            let _held = next_group(&mut track);
+            assert!(!groups.is_backlogged(t1 + MAX_SEND_DELAY - Duration::from_millis(1)));
+            assert!(groups.is_backlogged(t1 + MAX_SEND_DELAY));
+        }
+
+        #[test]
+        fn test_send_window_follows_the_congestion_window_within_its_range() {
+            assert_eq!(send_window(14_720), SEND_WINDOW_RANGE.0);
+            assert_eq!(send_window(400_000), 500_000);
+            assert_eq!(send_window(u64::MAX), SEND_WINDOW_RANGE.1);
+        }
+
+        #[test]
+        fn test_publish_reports_a_backlog() {
+            let (publisher, reader) = local_stream_publisher(SessionShared::new());
+            let mut track = subgroups_of(&reader);
+            assert_eq!(publish_one(publisher, 0), MoqResultCode::MoqOk);
+            let mut held = vec![next_group(&mut track)];
+            let start = std::time::Instant::now();
+            let mut last = MoqResultCode::MoqOk;
+            while last == MoqResultCode::MoqOk && start.elapsed() < MAX_SEND_DELAY * 3 {
+                std::thread::sleep(GROUP_DURATION + Duration::from_millis(5));
+                last = publish_one(publisher, 1);
+                if last == MoqResultCode::MoqOk {
+                    held.push(next_group(&mut track));
+                }
+            }
+            assert_eq!(last, MoqResultCode::MoqErrorBacklogged);
+            held.clear();
+            // The open group's timer drops the last payload the publisher itself holds
+            std::thread::sleep(GROUP_DURATION * 3);
+            assert_eq!(publish_one(publisher, 2), MoqResultCode::MoqOk, "no recovery once the backlog was sent");
+            unsafe { moq_publisher_destroy(publisher) };
         }
 
         /// A stream-mode publisher on a local track (no relay), and the track's reader.

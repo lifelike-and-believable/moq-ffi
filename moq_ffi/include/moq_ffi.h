@@ -61,6 +61,8 @@ typedef enum {
     MOQ_ERROR_INTERNAL = 5,
     MOQ_ERROR_UNSUPPORTED = 6,
     MOQ_ERROR_BUFFER_TOO_SMALL = 7,
+    /** moq_publish_data only: the connection is behind; the payload was not taken */
+    MOQ_ERROR_BACKLOGGED = 8,
 } MoqResultCode;
 
 /**
@@ -218,8 +220,8 @@ typedef void (*MoqCatalogCallback)(void* user_data, const MoqTrackInfo* tracks, 
  *   relay that had stopped answering, each returned in about 0.1 ms or less
  *   (the slowest of 60,000 publishes took 1.3 ms).
  *   moq_publish_data copies the payload and returns: the session sends it
- *   in the background, and when the relay is slow the transport drops what a
- *   lagging subscription cannot take instead of making the caller wait.
+ *   in the background. When the network cannot keep up, it refuses the payload
+ *   (MOQ_ERROR_BACKLOGGED) instead of making the caller wait.
  *
  * Calls that can wait for one of your callbacks, and for nothing else:
  *   moq_unsubscribe, moq_subscriber_destroy
@@ -527,6 +529,12 @@ MOQ_API void moq_publisher_destroy(MoqPublisher* publisher);
  *       subscribers that arrive later. This includes payloads published
  *       between moq_announce_namespace() and the relay's acceptance: they
  *       return MOQ_OK and reach nobody, because no subscription can exist yet.
+ * @note Stream mode, draft 18: when a payload of this publisher has waited more
+ *       than 500 ms to be sent, returns MOQ_ERROR_BACKLOGGED and does not take
+ *       the new one. The publisher and the session stay good: publish again
+ *       later, no new publisher and no reconnect. What was refused is a gap to
+ *       subscribers, so after refusing a video frame, publish nothing until
+ *       the next keyframe. A track nobody subscribes to never refuses.
  * @note Draft 18: when the relay refused or ended the publisher's namespace,
  *       returns MOQ_ERROR_CONNECTION_FAILED with the relay's reason
  *       ("Relay refused the namespace: ..." or "The namespace ended: ...").

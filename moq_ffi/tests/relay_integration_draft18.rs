@@ -32,6 +32,7 @@ const SUBSCRIBE_TOKEN_VAR: &str = "MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN";
 /// Upper bound for one test; moq_connect alone may take its 30 s timeout.
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[derive(Clone)]
 struct Relay {
     url: String,
     token: Option<String>,
@@ -161,6 +162,8 @@ unsafe extern "C" fn on_state(user_data: *mut c_void, state: MoqConnectionState)
 /// Box so their address stays valid for the callback.
 struct Client {
     ptr: *mut MoqClient,
+    name: String,
+    relay: Relay,
     states: Box<States>,
 }
 
@@ -182,12 +185,16 @@ impl Client {
             panic!("[{}] connect to {} failed: {:?}: {} (last error: {})", name, relay.display, code, message, error);
         }
         assert!(unsafe { moq_is_connected(ptr) }, "[{}] connected but moq_is_connected is false", name);
-        Client { ptr, states }
+        Client { ptr, name: name.to_string(), relay: relay.clone(), states }
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
+        // A session that was lost during the test is usually why the test failed.
+        if let Some(reason) = self.states.failure_reason() {
+            println!("[{}] states {:?}; {}", self.name, self.states.list(), self.relay.sanitize(&reason));
+        }
         unsafe {
             let result = moq_disconnect(self.ptr);
             if !result.message.is_null() {
@@ -219,6 +226,7 @@ unsafe extern "C" fn on_data(user_data: *mut c_void, data: *const u8, len: usize
 /// A subscriber with its sink; destroyed before the sink on drop.
 struct Subscription {
     ptr: *mut MoqSubscriber,
+    relay: Relay,
     sink: Box<Sink>,
 }
 
@@ -231,15 +239,28 @@ impl Subscription {
             moq_subscribe(client.ptr, ns.as_ptr(), tr.as_ptr(), Some(on_data), &*sink as *const Sink as *mut c_void)
         };
         assert!(!ptr.is_null(), "moq_subscribe failed for {}/{}", namespace, track);
-        Subscription { ptr, sink }
+        Subscription { ptr, relay: client.relay.clone(), sink }
     }
 
-    /// Waits until the relay has accepted the subscription.
+    /// Waits until the relay has accepted the subscription, and prints each
+    /// answer it gave until then. After `within` the result is false, but it
+    /// keeps watching for LATE to print how late the acceptance was.
     fn wait_active(&self, within: Duration) -> bool {
+        const LATE: Duration = Duration::from_secs(20);
         let start = Instant::now();
-        while start.elapsed() < within {
+        let mut last_reason = String::new();
+        while start.elapsed() < within + LATE {
             if unsafe { moq_is_subscribed(self.ptr) } {
-                return true;
+                let in_time = start.elapsed() < within;
+                if !in_time {
+                    println!("  accepted only after {:.2?}", start.elapsed());
+                }
+                return in_time;
+            }
+            let reason = last_error(&self.relay);
+            if reason != last_reason {
+                println!("  +{:.2?}: {}", start.elapsed(), reason);
+                last_reason = reason;
             }
             std::thread::sleep(Duration::from_millis(20));
         }

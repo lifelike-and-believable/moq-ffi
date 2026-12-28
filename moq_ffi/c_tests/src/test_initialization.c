@@ -43,6 +43,7 @@ void test_result_codes(void) {
     TEST_ASSERT_NEQ(MOQ_ERROR_INTERNAL, 0, "MOQ_ERROR_INTERNAL should not be 0");
     TEST_ASSERT_NEQ(MOQ_ERROR_UNSUPPORTED, 0, "MOQ_ERROR_UNSUPPORTED should not be 0");
     TEST_ASSERT_NEQ(MOQ_ERROR_BUFFER_TOO_SMALL, 0, "MOQ_ERROR_BUFFER_TOO_SMALL should not be 0");
+    TEST_ASSERT_NEQ(MOQ_ERROR_BACKLOGGED, 0, "MOQ_ERROR_BACKLOGGED should not be 0");
 }
 
 void test_connection_state_enum(void) {
