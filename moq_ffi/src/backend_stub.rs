@@ -42,6 +42,7 @@ pub enum MoqResultCode {
     MoqErrorInternal = 5,
     MoqErrorUnsupported = 6,
     MoqErrorBufferTooSmall = 7,
+    MoqErrorBacklogged = 8,
 }
 
 #[repr(C)]
@@ -1241,6 +1242,7 @@ mod tests {
             let _ = MoqResultCode::MoqErrorInternal;
             let _ = MoqResultCode::MoqErrorUnsupported;
             let _ = MoqResultCode::MoqErrorBufferTooSmall;
+            let _ = MoqResultCode::MoqErrorBacklogged;
         }
     }
 
@@ -1629,6 +1631,7 @@ mod tests {
             assert_eq!(MoqResultCode::MoqErrorInternal as i32, 5);
             assert_eq!(MoqResultCode::MoqErrorUnsupported as i32, 6);
             assert_eq!(MoqResultCode::MoqErrorBufferTooSmall as i32, 7);
+            assert_eq!(MoqResultCode::MoqErrorBacklogged as i32, 8);
         }
 
         #[test]
