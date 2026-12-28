@@ -32,6 +32,7 @@ const SUBSCRIBE_TOKEN_VAR: &str = "MOQ_FFI_TEST_RELAY_SUBSCRIBE_TOKEN";
 /// Upper bound for one test; moq_connect alone may take its 30 s timeout.
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[derive(Clone)]
 struct Relay {
     url: String,
     token: Option<String>,
@@ -161,6 +162,8 @@ unsafe extern "C" fn on_state(user_data: *mut c_void, state: MoqConnectionState)
 /// Box so their address stays valid for the callback.
 struct Client {
     ptr: *mut MoqClient,
+    name: String,
+    relay: Relay,
     states: Box<States>,
 }
 
@@ -182,12 +185,16 @@ impl Client {
             panic!("[{}] connect to {} failed: {:?}: {} (last error: {})", name, relay.display, code, message, error);
         }
         assert!(unsafe { moq_is_connected(ptr) }, "[{}] connected but moq_is_connected is false", name);
-        Client { ptr, states }
+        Client { ptr, name: name.to_string(), relay: relay.clone(), states }
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
+        // A session that was lost during the test is usually why the test failed.
+        if let Some(reason) = self.states.failure_reason() {
+            println!("[{}] states {:?}; {}", self.name, self.states.list(), self.relay.sanitize(&reason));
+        }
         unsafe {
             let result = moq_disconnect(self.ptr);
             if !result.message.is_null() {
