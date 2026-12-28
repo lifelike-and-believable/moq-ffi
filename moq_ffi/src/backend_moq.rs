@@ -67,6 +67,10 @@ const CONNECT_CANCELLED: &str = "Connect cancelled by moq_disconnect";
 // These timeouts prevent operations from hanging indefinitely
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 
+/// How often a silent session pings the relay. A relay may ask for a shorter
+/// idle timeout than ours; moq-rs relays use 10 s.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(4);
+
 // Global tokio runtime for async operations
 // This runtime handles:
 // - Async WebTransport/QUIC operations
@@ -1398,6 +1402,10 @@ unsafe fn moq_connect_impl(
         transport_config.max_concurrent_uni_streams(100u32.into());
         transport_config.datagram_receive_buffer_size(Some(1024 * 1024)); // 1MB buffer
         transport_config.datagram_send_buffer_size(1024 * 1024); // 1MB send buffer
+        // A session can have nothing to send (a publisher nobody subscribes to
+        // yet), and QUIC ends a connection that is silent for its idle timeout,
+        // 30 s here. Not every relay keeps it alive from its side.
+        transport_config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
         client_config.transport_config(std::sync::Arc::new(transport_config));
         
         endpoint.set_default_client_config(client_config.clone());
